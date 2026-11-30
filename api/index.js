@@ -50194,37 +50194,37 @@ console.log(
 //     Stremio
 // =====================================================
 
-
-
 let animehay = [];
 let animeHayTimeoutHandle;
 
 try {
     
+
 const animeHayTimeoutPromise = new Promise(resolve => {
     animeHayTimeoutHandle = setTimeout(
         () => resolve(null),
-        22000
+        8000
     );
 });
 
-    const animeHayResult = await Promise.race([
-        animehayPromise,
-        animeHayTimeoutPromise
-    ]);
+const animeHayResult = await Promise.race([
+    animehayPromise,
+    animeHayTimeoutPromise
+]);
 
-    if (animeHayResult === null) {
-        animehay = [];
+if (animeHayResult === null) {
+    animehay = [];
 
-        console.log(
-            "[ANIMEHAY] SOFT TIMEOUT:",
-            "Quá 8 giây, bỏ chờ AnimeHay để trả kết quả các nguồn khác."
-        );
-    } else {
-        animehay = Array.isArray(animeHayResult)
-            ? animeHayResult
-            : [];
-    }
+    console.log(
+        "[ANIMEHAY] SOFT TIMEOUT:",
+        "Quá 8 giây, trả kết quả các nguồn khác mà không tiếp tục chờ AnimeHay."
+    );
+} else {
+    animehay = Array.isArray(animeHayResult)
+        ? animeHayResult
+        : [];
+}
+
 
 } catch (e) {
     console.error(
