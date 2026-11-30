@@ -31811,11 +31811,72 @@ async function animeHayLoadLinks(
             );
 
 
-        console.log(
+                console.log(
             "[ANIMEHAY] LINK PAGE LENGTH:",
             html.length
         );
 
+        // [ANIMEHAY LOADLINKS DIAGNOSTIC]
+        // Chẩn đoán đúng HTML mà hàm đang dùng để tìm player.
+        try {
+            const animeHayLoadDiag = cheerio.load(html);
+
+            const playerElements = [];
+
+            animeHayLoadDiag(
+                "iframe, embed, video, source"
+            ).each((index, element) => {
+                const node = animeHayLoadDiag(element);
+
+                playerElements.push({
+                    tag: element.tagName,
+                    src: node.attr("src") || "",
+                    dataSrc: node.attr("data-src") || "",
+                    dataUrl: node.attr("data-url") || "",
+                    type: node.attr("type") || ""
+                });
+            });
+
+            const playerScripts = [];
+
+            animeHayLoadDiag("script").each((index, element) => {
+                const node = animeHayLoadDiag(element);
+                const src = node.attr("src") || "";
+                const body = node.html() || node.text() || "";
+
+                if (
+                    src ||
+                    /player|jwplayer|iframe|embed|m3u8|video|source|playlist|file|server/i.test(body)
+                ) {
+                    playerScripts.push({
+                        src,
+                        length: body.length,
+                        preview: body.slice(0, 1000)
+                    });
+                }
+            });
+
+            console.log(
+                "[ANIMEHAY LOAD DIAG] PAGE URL:",
+                response?.request?.res?.responseUrl || ""
+            );
+
+            console.log(
+                "[ANIMEHAY LOAD DIAG] PLAYER ELEMENTS:",
+                JSON.stringify(playerElements.slice(0, 30))
+            );
+
+            console.log(
+                "[ANIMEHAY LOAD DIAG] PLAYER SCRIPTS:",
+                JSON.stringify(playerScripts.slice(0, 20))
+            );
+
+        } catch (diagError) {
+            console.log(
+                "[ANIMEHAY LOAD DIAG] ERROR:",
+                diagError?.message || String(diagError)
+            );
+        }
 
         if (!html) {
 
