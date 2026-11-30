@@ -31012,6 +31012,67 @@ async function animeHayExtractVideoUrls(
             html.length
         );
 
+        // [ANIMEHAY DIAGNOSTIC] Inspect current player structure.
+        try {
+            const animeHayDiagDom = cheerio.load(html);
+
+            const animeHayDiagIframes = [];
+
+            animeHayDiagDom(
+                "iframe, embed, video, source"
+            ).each((index, element) => {
+                const node = animeHayDiagDom(element);
+
+                animeHayDiagIframes.push({
+                    tag: element.tagName,
+                    src: node.attr("src") || "",
+                    dataSrc: node.attr("data-src") || "",
+                    dataUrl: node.attr("data-url") || "",
+                    type: node.attr("type") || ""
+                });
+            });
+
+            const animeHayDiagScripts = [];
+
+            animeHayDiagDom("script").each((index, element) => {
+                const node = animeHayDiagDom(element);
+                const src = node.attr("src") || "";
+                const body = node.html() || node.text() || "";
+
+                if (
+                    src ||
+                    /player|jwplayer|iframe|embed|m3u8|video|source|playlist|file/i.test(body)
+                ) {
+                    animeHayDiagScripts.push({
+                        src,
+                        length: body.length,
+                        preview: body.slice(0, 700)
+                    });
+                }
+            });
+
+            console.log(
+                "[ANIMEHAY DIAG] PAGE URL:",
+                response?.request?.res?.responseUrl || ""
+            );
+
+            console.log(
+                "[ANIMEHAY DIAG] PLAYER ELEMENTS:",
+                JSON.stringify(animeHayDiagIframes.slice(0, 20))
+            );
+
+            console.log(
+                "[ANIMEHAY DIAG] PLAYER SCRIPTS:",
+                JSON.stringify(animeHayDiagScripts.slice(0, 15))
+            );
+
+        } catch (animeHayDiagError) {
+            console.log(
+                "[ANIMEHAY DIAG] ERROR:",
+                animeHayDiagError.message
+            );
+        }
+
 
         /*
          * =================================================
