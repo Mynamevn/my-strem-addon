@@ -32043,6 +32043,125 @@ async function animeHayLoadLinks(
 
 
         // =================================================
+        // ANIMEHAY SERVER MAP: AHS / HY
+        // Đọc các máy chủ được khai báo trong $wp_servers.
+        // Giữ nguyên nhánh EMBED-JW hiện có bên dưới.
+        // =================================================
+
+        const animeHayServerCandidates = [];
+
+        try {
+            const wpServersMatch = html.match(
+                /(?:var|let|const)\s+\$wp_servers\s*=\s*\{([\s\S]*?)\};/i
+            );
+
+            if (wpServersMatch?.[1]) {
+                const serverRegex =
+                    /['"]([^'"]+)['"]\s*:\s*['"](https?:\/\/[^'"]+)['"]/gi;
+
+                let serverMatch;
+
+                while (
+                    (serverMatch = serverRegex.exec(wpServersMatch[1]))
+                ) {
+                    const serverName = String(
+                        serverMatch[1] || ""
+                    ).trim();
+
+                    const rawServerUrl = animeHayUnescapeUrl(
+                        serverMatch[2]
+                    );
+
+                    try {
+                        const parsedServerUrl = new URL(rawServerUrl);
+
+                        const hostname =
+                            parsedServerUrl.hostname.toLowerCase();
+
+                        // Chỉ nhận hai hệ thống máy chủ đã xuất hiện
+                        // trong HTML AnimeHay của Monster.
+                        const trustedHost =
+                            /(^|\.)vipah06\.xyz$/i.test(hostname) ||
+                            /(^|\.)ahay\.video$/i.test(hostname);
+
+                        if (
+                            parsedServerUrl.protocol !== "https:" ||
+                            !trustedHost
+                        ) {
+                            continue;
+                        }
+
+                        animeHayServerCandidates.push({
+                            name: serverName,
+                            url: parsedServerUrl.href
+                        });
+
+                    } catch (_) {
+                        // Bỏ qua URL máy chủ không hợp lệ.
+                    }
+                }
+            }
+
+        } catch (serverParseError) {
+            console.log(
+                "[ANIMEHAY] WP SERVER PARSE ERROR:",
+                serverParseError?.message || String(serverParseError)
+            );
+        }
+
+        console.log(
+            "[ANIMEHAY] WP SERVERS:",
+            JSON.stringify(animeHayServerCandidates)
+        );
+
+        if (animeHayServerCandidates.length > 0) {
+            const serverResults = await Promise.allSettled(
+                animeHayServerCandidates.map(async server => {
+                    console.log(
+                        "[ANIMEHAY] RESOLVE SERVER:",
+                        server.name,
+                        server.url
+                    );
+
+                    return {
+                        server,
+                        links: await animeHayExtractVideoUrls(server.url)
+                    };
+                })
+            );
+
+            for (const result of serverResults) {
+                if (result.status !== "fulfilled") {
+                    console.log(
+                        "[ANIMEHAY] SERVER RESOLVE ERROR:",
+                        result.reason?.message ||
+                        String(result.reason)
+                    );
+                    continue;
+                }
+
+                const server = result.value.server;
+                const serverLinks = result.value.links || [];
+
+                console.log(
+                    "[ANIMEHAY] SERVER RESOLVE RESULT:",
+                    JSON.stringify({
+                        server: server.name,
+                        url: server.url,
+                        count: serverLinks.length
+                    })
+                );
+
+                for (const item of serverLinks) {
+                    addUrl({
+                        ...item,
+                        referer: item.referer || server.url
+                    });
+                }
+            }
+        }
+
+        // =================================================
         // RESOLVE EMBED
         // =================================================
 
