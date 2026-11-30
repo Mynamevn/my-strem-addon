@@ -31012,9 +31012,33 @@ async function animeHayExtractVideoUrls(
             html.length
         );
 
+
+        console.log(
+            "[ANIMEHAY EXTRACT DIAG] RESPONSE:",
+            JSON.stringify({
+                requestedUrl: episodeUrl,
+                finalUrl:
+                    response?.request?.res?.responseUrl || "",
+                status: response?.status || 0,
+                contentType:
+                    response?.headers?.["content-type"] || "",
+                htmlLength: html.length
+            })
+        );
+
+        console.log(
+            "[ANIMEHAY EXTRACT DIAG] BEFORE CHEERIO"
+        );
+
+
         // [ANIMEHAY DIAGNOSTIC] Inspect current player structure.
         try {
             const animeHayDiagDom = cheerio.load(html);
+
+
+            console.log(
+                "[ANIMEHAY EXTRACT DIAG] CHEERIO OK"
+            );
 
             const animeHayDiagIframes = [];
 
@@ -31073,6 +31097,10 @@ async function animeHayExtractVideoUrls(
             );
         }
 
+
+        console.log(
+            "[ANIMEHAY EXTRACT DIAG] DIAGNOSTIC COMPLETE"
+        );
 
         /*
          * =================================================
