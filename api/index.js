@@ -30856,7 +30856,8 @@ function animeHayExtractPlayableUrls(
 // =====================================================
 
 async function animeHayExtractVideoUrls(
-    episodeUrl
+    episodeUrl,
+    options = {}
 ) {
 
     const urls =
@@ -30981,7 +30982,9 @@ async function animeHayExtractVideoUrls(
                 {
 
                     timeout:
-                        15000,
+    Number(options.timeout) > 0
+        ? Number(options.timeout)
+        : 15000,
 
                     headers: {
 
@@ -32151,10 +32154,29 @@ async function animeHayLoadLinks(
                         server.url
                     );
 
-                    return {
-                        server,
-                        links: await animeHayExtractVideoUrls(server.url)
-                    };
+                    const resolveStartedAt = Date.now();
+
+const links = await animeHayExtractVideoUrls(
+    server.url,
+    {
+        timeout: 2200
+    }
+);
+
+console.log(
+    "[ANIMEHAY] SERVER RESOLVE RESULT:",
+    JSON.stringify({
+        server: server.name,
+        url: server.url,
+        count: links.length,
+        elapsedMs: Date.now() - resolveStartedAt
+    })
+);
+
+return {
+    server,
+    links
+};
                 })
             );
 
