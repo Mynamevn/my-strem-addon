@@ -32112,8 +32112,9 @@ async function animeHayLoadLinks(
                         // Chỉ nhận hai hệ thống máy chủ đã xuất hiện
                         // trong HTML AnimeHay của Monster.
                         const trustedHost =
-                            /(^|\.)vipah06\.xyz$/i.test(hostname) ||
-                            /(^|\.)ahay\.video$/i.test(hostname);
+    /(^|\.)vipah06\.xyz$/i.test(hostname) ||
+    /(^|\.)ahay\.video$/i.test(hostname) ||
+    /(^|\.)ahay\.stream$/i.test(hostname);
 
                         if (
                             parsedServerUrl.protocol !== "https:" ||
@@ -32202,8 +32203,12 @@ return {
                     })
                 );
 
-                for (const item of serverLinks) {
-                    addUrl({
+                                for (const item of serverLinks) {
+                    if (!item?.url) {
+                        continue;
+                    }
+
+                    links.push({
                         ...item,
                         referer: item.referer || server.url
                     });
