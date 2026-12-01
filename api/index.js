@@ -30,8 +30,73 @@ const cheerio = require('cheerio');
 const { waitUntil } = require('@vercel/functions');
 
 const crypto = require('crypto');
+
 const http2 = require('http2');
+const https = require('https');
 const express = require('express');
+
+// [FHDC] Dedicated HTTPS keep-alive connection pool.
+const PHIMHDCS_FHDC_HTTPS_AGENT = new https.Agent({
+    keepAlive: true,
+    keepAliveMsecs: 1000,
+    maxSockets: 16,
+    maxFreeSockets: 8,
+    timeout: 60000
+});
+
+// =========================================================================
+// [MỚI CHÈN] - CÁC HÀM TIỆN ÍCH BYPASS ANIMESUB (MIỄN PHÍ)
+// =========================================================================
+const { HttpsProxyAgent } = require("https-proxy-agent");
+
+let cachedFreeProxy = null;
+
+async function getFreeVietnameseProxy() {
+    if (cachedFreeProxy) return cachedFreeProxy;
+    try {
+        const proxyApiUrl = "https://proxyscrape.com";
+        const response = await axios.get(proxyApiUrl, { timeout: 4000 });
+        const proxyList = response.data.split("\r\n").filter(p => p.trim() !== "");
+        for (let i = 0; i < Math.min(proxyList.length, 5); i++) {
+            const [host, port] = proxyList[i].split(":");
+            try {
+                const agent = new HttpsProxyAgent(`http://${host}:${port}`);
+                await axios.get("https://httpbin.org", { httpsAgent: agent, proxy: false, timeout: 2000 });
+                cachedFreeProxy = `http://${host}:${port}`;
+                return cachedFreeProxy;
+            } catch (err) {}
+        }
+    } catch (e) {}
+    return null;
+}
+
+function unpackPacker(p, a, c, k) {
+    const baseConvert = (n) => {
+        return (n < a ? '' : baseConvert(Math.floor(n / a))) + 
+               ((n % a) > 35 ? String.fromCharCode((n % a) + 29) : (n % a).toString(36));
+    };
+    const dict = {};
+    while (c--) { if (k[c]) dict[baseConvert(c)] = k[c]; }
+    return p.replace(/\b\w+\b/g, (match) => dict[match] || match);
+}
+
+function generateHydraxToken(index, size, md5Id, resId, frag) {
+    try {
+        const sizeStr = String(size);
+        const digitBytes = Buffer.alloc(sizeStr.length);
+        for (let i = 0; i < sizeStr.length; i++) { digitBytes[i] = sizeStr.charCodeAt(i) - 0x30; }
+        const keyHexStr = crypto.createHash('md5').update(digitBytes).digest('hex');
+        const keyHex = Buffer.from(keyHexStr, 'ascii');
+        const iv = Buffer.alloc(16); keyHex.copy(iv, 0, 0, 16);
+        const pathStr = `/mp4/${md5Id}/${resId}/${size}/${frag}/${index}`;
+        const path = Buffer.from(pathStr, 'utf-8');
+        const cipher = crypto.createCipheriv('aes-128-ctr', keyHex.slice(0, 16), iv);
+        let enc = Buffer.concat([cipher.update(path), cipher.final()]);
+        let firstBase64 = enc.toString('base64').replace(/=+$/, '');
+        const firstBytes = Buffer.from(firstBase64, 'binary');
+        return firstBytes.toString('base64').replace(/=+$/, '');
+    } catch (e) { return null; }
+}
 
 const manifest = {
 
@@ -61,6 +126,7 @@ const manifest = {
 
         idPrefixes: [
         "tt",
+        "animet:",
         "vnwpsw:",
         "movina-classic:",
         "vmttv:",
@@ -452,28 +518,267 @@ return (
 }
 
 // [CORE-003.03] [PROVIDERS: ALL] CATALOG DEDUPLICATION
-function catalogDedupe(items) {
+// CROSS-LANGUAGE TITLE IDENTITY
 
-const seen = new Set();
-const result = [];
+function catalogIdentityKeys(item) {
 
-for (const item of items || []) {
+    const keys = new Set();
 
-    const key = catalogKey(item);
-
-    if (!key || seen.has(key)) {
-        continue;
+    if (!item) {
+        return [];
     }
 
-    seen.add(key);
-    result.push(item);
+    const series =
+        isSeriesItem(item);
+
+    const type =
+        series ? "series" : "movie";
+
+    // -----------------------------------------------------
+    // 1. IMDb ID
+    // -----------------------------------------------------
+
+    const imdbCandidates = [
+        item?.imdb_id,
+        item?.imdbId,
+        item?.imdb,
+        item?.imdb?.id
+    ];
+
+    for (const value of imdbCandidates) {
+
+        const raw =
+            typeof value === "string" ||
+            typeof value === "number"
+                ? String(value).trim()
+                : "";
+
+        const match =
+            raw.match(/^tt\d+$/i);
+
+        if (match) {
+
+            keys.add(
+                "imdb:" +
+                match[0].toLowerCase() +
+                ":" +
+                type
+            );
+        }
+    }
+
+    // -----------------------------------------------------
+    // 2. TMDB ID
+    // -----------------------------------------------------
+
+    const tmdbCandidates = [
+        item?.tmdb_id,
+        item?.tmdbId,
+        item?.tmdb?.id
+    ];
+
+    for (const value of tmdbCandidates) {
+
+        const id =
+            String(value || "").trim();
+
+        if (/^\d+$/.test(id)) {
+
+            keys.add(
+                "tmdb:" +
+                id +
+                ":" +
+                type
+            );
+        }
+    }
+
+    // -----------------------------------------------------
+    // 3. RELEASE YEAR
+    // -----------------------------------------------------
+
+    const year =
+        itemYear(item);
+
+    if (
+        !Number.isInteger(year) ||
+        year < 1900 ||
+        year > 2100
+    ) {
+        return Array.from(keys);
+    }
+
+    // -----------------------------------------------------
+    // 4. COLLECT ALL AVAILABLE TITLE ALIASES
+    // -----------------------------------------------------
+
+    const aliases = new Set();
+
+    const titleFields = [
+        "name",
+        "origin_name",
+        "original_name",
+        "title",
+        "english_name",
+        "englishName",
+        "japanese_name",
+        "japaneseName",
+        "romaji_name",
+        "romajiName"
+    ];
+
+    for (const field of titleFields) {
+
+        const value =
+            item?.[field];
+
+        if (typeof value !== "string") {
+            continue;
+        }
+
+        const normalized =
+            catalogNormalize(value);
+
+        if (normalized.length >= 3) {
+            aliases.add(normalized);
+        }
+    }
+
+    // -----------------------------------------------------
+    // 5. ALTERNATIVE TITLES
+    // -----------------------------------------------------
+
+    const aliasFields = [
+        "aliases",
+        "alternative_titles",
+        "alternativeTitles",
+        "titles"
+    ];
+
+    for (const field of aliasFields) {
+
+        const values =
+            item?.[field];
+
+        if (!Array.isArray(values)) {
+            continue;
+        }
+
+        for (const value of values) {
+
+            const title =
+                typeof value === "string"
+                    ? value
+                    : (
+                        value?.name ||
+                        value?.title ||
+                        value?.english_name ||
+                        ""
+                    );
+
+            const normalized =
+                catalogNormalize(title);
+
+            if (normalized.length >= 3) {
+                aliases.add(normalized);
+            }
+        }
+    }
+
+    // -----------------------------------------------------
+    // 6. TITLE + YEAR + TYPE IDENTITY
+    //
+    // Không gộp nếu khác năm hoặc khác loại phim.
+    // -----------------------------------------------------
+
+    for (const alias of aliases) {
+
+        keys.add(
+            "title:" +
+            type +
+            ":" +
+            year +
+            ":" +
+            alias
+        );
+    }
+
+    return Array.from(keys);
 }
 
-return result;
 
+// ---------------------------------------------------------
+// GLOBAL CATALOG DEDUPLICATION
+// ---------------------------------------------------------
+
+function catalogDedupe(items) {
+
+    const seenExact = new Set();
+
+    const seenIdentity = new Set();
+
+    const result = [];
+
+    let removed = 0;
+
+    for (const item of items || []) {
+
+        if (!item) {
+            continue;
+        }
+
+        // Giữ nguyên cơ chế nhận diện trùng cũ.
+        const exactKey =
+            catalogKey(item);
+
+        const identityKeys =
+            catalogIdentityKeys(item);
+
+        // Trùng ID / slug cũ.
+        if (
+            exactKey &&
+            seenExact.has(exactKey)
+        ) {
+            removed++;
+            continue;
+        }
+
+        // Trùng định danh tác phẩm.
+        const duplicateIdentity =
+            identityKeys.some(
+                key => seenIdentity.has(key)
+            );
+
+        if (duplicateIdentity) {
+            removed++;
+            continue;
+        }
+
+        if (exactKey) {
+            seenExact.add(exactKey);
+        }
+
+        for (const key of identityKeys) {
+            seenIdentity.add(key);
+        }
+
+        result.push(item);
+    }
+
+    if (removed > 0) {
+
+        console.log(
+            "[CATALOG DEDUPE]",
+            JSON.stringify({
+                before: (items || []).length,
+                after: result.length,
+                removed
+            })
+        );
+    }
+
+    return result;
 }
-
-
 
 /* ============================================================
    [CORE-003.04] [PROVIDERS: ALL] PHIMAPI REQUEST COORDINATOR
@@ -1556,16 +1861,17 @@ async function movinaTrendingLoadIMDb(items) {
 
     const cacheKey = isSeries ? "series" : "movie";
 
-    function normalizeTitle(value) {
-        return String(value || "")
-            .toLowerCase()
-            .normalize("NFD")
-            .replace(/[\u0300-\u036f]/g, "")
-            .replace(/đ/g, "d")
-            .replace(/[^\p{L}\p{N}]+/gu, " ")
-            .replace(/\s+/g, " ")
-            .trim();
-    }
+
+function normalizeTitle(value) {
+    return String(value || "")
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .toLowerCase()
+        .replace(/[^a-z0-9]+/g, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
 
     function ratingOf(title) {
         const rating = Number(
@@ -6023,6 +6329,332 @@ console.log(
  10. ANIMATION NEW
    ============================================================ */
 
+/* ============================================================
+   [ANIMATION-DEDUP.01] CROSS-LANGUAGE ANIMATION IDENTITY
+   Chống trùng phim hoạt hình giữa tên Việt / Nhật / Anh.
+   Chỉ áp dụng cho catalog Hoạt hình.
+   ============================================================ */
+
+function movinaAnimationDedupe(items) {
+
+    const list =
+        Array.isArray(items)
+            ? items
+            : [];
+
+    if (list.length <= 1) {
+        return list;
+    }
+
+    const parent =
+        list.map((_, index) => index);
+
+    function find(index) {
+
+        if (parent[index] !== index) {
+            parent[index] =
+                find(parent[index]);
+        }
+
+        return parent[index];
+    }
+
+    function union(a, b) {
+
+        const rootA = find(a);
+        const rootB = find(b);
+
+        if (rootA !== rootB) {
+            parent[rootB] = rootA;
+        }
+    }
+
+    const identityOwners = new Map();
+
+    const identityKeys =
+        list.map(item => {
+
+            const keys = new Set();
+
+            // ---------------------------------------------
+            // 1. IMDb ID: định danh mạnh nhất.
+            // ---------------------------------------------
+
+            const imdbCandidates = [
+                item?.__movinaCinemetaImdbId,
+                item?.imdb,
+                item?.imdb?.id,
+                item?.imdb?.imdb_id,
+                item?.imdb_id,
+                item?.imdbId,
+                item?.tmdb?.imdb_id
+            ];
+
+            for (const value of imdbCandidates) {
+
+                const match =
+                    String(
+                        typeof value === "object"
+                            ? ""
+                            : value || ""
+                    )
+                    .trim()
+                    .match(/^tt\d+$/i);
+
+                if (match) {
+                    keys.add(
+                        "imdb:" +
+                        match[0].toLowerCase()
+                    );
+                }
+            }
+
+            // ---------------------------------------------
+            // 2. TMDB ID.
+            // ---------------------------------------------
+
+            const tmdbCandidates = [
+                item?.tmdb_id,
+                item?.tmdbId,
+                item?.tmdb?.id
+            ];
+
+            for (const value of tmdbCandidates) {
+
+                const id =
+                    String(value || "").trim();
+
+                if (/^\d+$/.test(id)) {
+                    keys.add(
+                        "tmdb:" + id
+                    );
+                }
+            }
+
+            // ---------------------------------------------
+            // 3. Tập hợp các tên và tên thay thế.
+            // ---------------------------------------------
+
+            const titleFields = [
+                "name",
+                "origin_name",
+                "original_name",
+                "title",
+                "english_name",
+                "japanese_name",
+                "romaji_name"
+            ];
+
+            const aliases = new Set();
+
+            for (const field of titleFields) {
+
+                const value =
+                    item?.[field];
+
+                if (typeof value === "string") {
+
+                    const normalized =
+                        catalogNormalize(value);
+
+                    if (normalized.length >= 4) {
+                        aliases.add(normalized);
+                    }
+                }
+            }
+
+            const aliasFields = [
+                "aliases",
+                "alternative_titles",
+                "alternativeTitles",
+                "titles"
+            ];
+
+            for (const field of aliasFields) {
+
+                const values =
+                    item?.[field];
+
+                if (!Array.isArray(values)) {
+                    continue;
+                }
+
+                for (const value of values) {
+
+                    const title =
+                        typeof value === "string"
+                            ? value
+                            : (
+                                value?.name ||
+                                value?.title ||
+                                ""
+                            );
+
+                    const normalized =
+                        catalogNormalize(title);
+
+                    if (normalized.length >= 4) {
+                        aliases.add(normalized);
+                    }
+                }
+            }
+
+            // ---------------------------------------------
+            // 4. Chỉ ghép tên khi cùng năm và cùng loại.
+            //
+            // Tránh ghép nhầm phim remake hoặc movie/series.
+            // ---------------------------------------------
+
+            const year =
+                Number(itemYear(item)) || 0;
+
+            const type =
+                item?.__catalogType ||
+                (
+                    isSeriesItem(item)
+                        ? "series"
+                        : "movie"
+                );
+
+            if (year >= 1900 && year <= 2100) {
+
+                for (const alias of aliases) {
+
+                    keys.add(
+                        "title:" +
+                        type +
+                        ":" +
+                        year +
+                        ":" +
+                        alias
+                    );
+                }
+            }
+
+            return Array.from(keys);
+        });
+
+    // ---------------------------------------------
+    // 5. Ghép các bản ghi có chung định danh.
+    // ---------------------------------------------
+
+    for (
+        let index = 0;
+        index < identityKeys.length;
+        index++
+    ) {
+
+        for (const key of identityKeys[index]) {
+
+            if (identityOwners.has(key)) {
+
+                union(
+                    index,
+                    identityOwners.get(key)
+                );
+
+            } else {
+
+                identityOwners.set(
+                    key,
+                    index
+                );
+            }
+        }
+    }
+
+    // ---------------------------------------------
+    // 6. Gộp bản ghi, giữ thông tin đầy đủ.
+    // ---------------------------------------------
+
+    const groups = new Map();
+
+    for (
+        let index = 0;
+        index < list.length;
+        index++
+    ) {
+
+        const root = find(index);
+
+        if (!groups.has(root)) {
+            groups.set(root, []);
+        }
+
+        groups.get(root).push(index);
+    }
+
+    const result = [];
+
+    const duplicateSamples = [];
+
+    for (const indexes of groups.values()) {
+
+        let merged = {
+            ...list[indexes[0]]
+        };
+
+        for (const index of indexes.slice(1)) {
+
+            const next = list[index];
+
+            merged = {
+                ...next,
+                ...merged,
+
+                __isAnimation:
+                    merged.__isAnimation === true ||
+                    next.__isAnimation === true
+            };
+
+            if (!merged.__catalogType) {
+                merged.__catalogType =
+                    next.__catalogType;
+            }
+        }
+
+        result.push(merged);
+
+        if (indexes.length > 1) {
+
+            duplicateSamples.push({
+                kept:
+                    merged.name ||
+                    merged.origin_name ||
+                    "",
+
+                mergedCount:
+                    indexes.length,
+
+                aliases:
+                    indexes.map(index => ({
+                        name:
+                            list[index]?.name || "",
+
+                        origin_name:
+                            list[index]?.origin_name || "",
+
+                        year:
+                            itemYear(list[index])
+                    }))
+            });
+        }
+    }
+
+    console.log(
+        "[ANIMATION CROSS-LANGUAGE DEDUPE]",
+        JSON.stringify({
+            before: list.length,
+            after: result.length,
+            removed: list.length - result.length,
+            duplicateGroups: duplicateSamples.length,
+            samples: duplicateSamples.slice(0, 10)
+        })
+    );
+
+    return result;
+}
+
 async function fetchAnimationNew() {
 
     const sources = [];
@@ -6061,10 +6693,11 @@ async function fetchAnimationNew() {
         );
 
     const all =
-        catalogDedupe(
+        movinaAnimationDedupe(
             groups.flat()
         )
             .map(
+
                 item => {
 
                     const series =
@@ -7288,7 +7921,10 @@ const requests = [];
         }
     }
 
-    let items = Array.from(merged.values());
+    let items =
+        movinaAnimationDedupe(
+            Array.from(merged.values())
+        );
 
     /*
      * Chỉ giữ hoạt hình đúng loại.
@@ -8278,10 +8914,12 @@ function movinaIdentityTitles(
 }
 
 
+
 function movinaIdentityMatches(
     source,
     candidate,
-    type
+    type,
+    options = {}
 ) {
     if (!candidate) {
         return false;
@@ -8301,7 +8939,10 @@ function movinaIdentityMatches(
             .trim()
             .toLowerCase();
 
-    if (candidateType) {
+    if (
+        candidateType &&
+        options.ignoreTypeMismatch !== true
+    ) {
         const allowed =
             type === "series"
                 ? ["series", "tv", "tvshow", "tvshows"]
@@ -8323,6 +8964,7 @@ function movinaIdentityMatches(
             candidateTitles.includes(title)
         );
 
+    // Tên vẫn phải có bằng chứng khớp.
     if (!titleMatched) {
         return false;
     }
@@ -8333,15 +8975,6 @@ function movinaIdentityMatches(
     const candidateYear =
         movinaIdentityGetYear(candidate);
 
-    /*
-     * Với series có hậu tố mùa:
-     * Năm PhimAPI có thể là năm phát hành mùa phim,
-     * trong khi Cinemeta dùng năm bắt đầu của series.
-     *
-     * Chỉ bỏ kiểm tra năm trong trường hợp này.
-     * Tên gốc sau khi bỏ hậu tố mùa vẫn phải khớp.
-     */
-
     const hasSeasonSuffix =
         type === "series" &&
         [
@@ -8350,10 +8983,19 @@ function movinaIdentityMatches(
             source?.original_name
         ].some(movinaIdentityHasSeasonSuffix);
 
-    if (sourceYear && !hasSeasonSuffix) {
-        if (
-            !candidateYear ||
-            candidateYear !== sourceYear
+    if (sourceYear > 0 && !hasSeasonSuffix) {
+        const yearTolerance = Math.max(
+            0,
+            Number(options.yearTolerance) || 0
+        );
+
+        if (candidateYear <= 0) {
+            if (options.allowMissingYear !== true) {
+                return false;
+            }
+        } else if (
+            Math.abs(candidateYear - sourceYear) >
+            yearTolerance
         ) {
             return false;
         }
@@ -8361,6 +9003,7 @@ function movinaIdentityMatches(
 
     return true;
 }
+
 
 // Cập nhật các Catalog đã được cache.
 // Không thay đổi poster, tên hoặc thứ tự phim.
@@ -8536,12 +9179,13 @@ async function movinaVerifyImdbIdentity(
             ""
     };
 
-    let identityMatched =
-        movinaIdentityMatches(
-            source,
-            candidate,
-            type
-        );
+let identityMatched =
+    movinaIdentityMatches(
+        source,
+        candidate,
+        type,
+        options
+    );
 
     /*
      * TMDB đã xác nhận chính xác tên + năm + loại phim
@@ -8566,9 +9210,12 @@ async function movinaVerifyImdbIdentity(
                 ? ["series", "tv", "tvshow", "tvshows"]
                 : ["movie", "film"];
 
-        const typeMatched =
-    Boolean(candidateType) &&
-    allowedTypes.includes(candidateType);
+const typeMatched =
+    options.ignoreTypeMismatch === true ||
+    (
+        Boolean(candidateType) &&
+        allowedTypes.includes(candidateType)
+    );
 
         const sourceYear =
             movinaIdentityGetYear(source);
@@ -8576,10 +9223,18 @@ async function movinaVerifyImdbIdentity(
         const candidateYear =
             movinaIdentityGetYear(candidate);
 
-        const yearMatched =
+const yearTolerance = Math.max(
+    0,
+    Number(options.yearTolerance) || 0
+);
+
+const yearMatched =
     sourceYear > 0 &&
-    candidateYear > 0 &&
-    candidateYear === sourceYear;
+    (
+        candidateYear > 0
+            ? Math.abs(candidateYear - sourceYear) <= yearTolerance
+            : options.allowMissingYear === true
+    );
 
         identityMatched =
             typeMatched &&
@@ -8620,7 +9275,8 @@ async function movinaVerifyImdbIdentity(
 async function movinaResolveAndVerifyImdb(
     item,
     detail,
-    type
+    type,
+    options = {}
 ) {
     const source = {
         ...item,
@@ -8665,12 +9321,13 @@ async function movinaResolveAndVerifyImdb(
             continue;
         }
 
-        const verified =
-            await movinaVerifyImdbIdentity(
-                source,
-                possibleId,
-                type
-            );
+const verified =
+    await movinaVerifyImdbIdentity(
+        source,
+        possibleId,
+        type,
+        options
+    );
 
         if (verified) {
             return verified;
@@ -8810,13 +9467,14 @@ async function movinaResolveAndVerifyImdb(
     const matched = new Map();
 
     for (const candidate of results.flat()) {
-        if (
-            !movinaIdentityMatches(
-                source,
-                candidate,
-                type
-            )
-        ) {
+if (
+    !movinaIdentityMatches(
+        source,
+        candidate,
+        type,
+        options
+    )
+) {
             continue;
         }
 
@@ -8826,32 +9484,183 @@ async function movinaResolveAndVerifyImdb(
         );
     }
 
-    if (matched.size === 1) {
-        const candidate =
-            matched.values().next().value;
 
+    // ========================================================
+    // CINEMETA CANDIDATE RANKING
+    // Không từ chối chỉ vì có nhiều kết quả.
+    // Chỉ chọn khi có một ứng viên thắng rõ ràng.
+    // ========================================================
+
+    const sourcePrimary =
+        movinaIdentityNormalizeTitle(
+            source.name || source.title
+        );
+
+    const sourceOriginal =
+        movinaIdentityNormalizeTitle(
+            source.origin_name ||
+            source.original_name ||
+            ""
+        );
+
+const rankingSourceYear =
+    movinaIdentityGetYear(source);
+
+    const rankedIdentityCandidates = [
+        ...matched.values()
+    ]
+        .map(candidate => {
+            const candidatePrimary =
+                movinaIdentityNormalizeTitle(
+                    candidate.name ||
+                    candidate.title ||
+                    ""
+                );
+
+            const candidateOriginal =
+                movinaIdentityNormalizeTitle(
+                    candidate.origin_name ||
+                    candidate.original_name ||
+                    candidate.original_title ||
+                    ""
+                );
+
+            const candidateYear =
+                movinaIdentityGetYear(candidate);
+
+            const candidateType =
+                String(candidate.type || "")
+                    .trim()
+                    .toLowerCase();
+
+            let score = 500;
+
+            if (
+                sourcePrimary &&
+                candidatePrimary === sourcePrimary
+            ) {
+                score += 1000;
+            }
+
+            if (
+                sourceOriginal &&
+                candidateOriginal === sourceOriginal
+            ) {
+                score += 900;
+            }
+
+            if (
+                sourcePrimary &&
+                candidateOriginal === sourcePrimary
+            ) {
+                score += 800;
+            }
+
+            if (
+                sourceOriginal &&
+                candidatePrimary === sourceOriginal
+            ) {
+                score += 750;
+            }
+
+if (rankingSourceYear > 0 && candidateYear > 0) {
+    const difference =
+        Math.abs(candidateYear - rankingSourceYear);
+
+                if (difference === 0) {
+                    score += 300;
+                } else if (difference === 1) {
+                    score += 150;
+                }
+            }
+
+            const expectedTypes =
+                type === "series"
+                    ? ["series", "tv", "tvshow", "tvshows"]
+                    : ["movie", "film"];
+
+            if (expectedTypes.includes(candidateType)) {
+                score += 50;
+            }
+
+            return {
+                candidate,
+                score,
+                candidateYear,
+                candidatePrimary,
+                candidateOriginal
+            };
+        })
+        .sort((a, b) => b.score - a.score);
+
+    const bestIdentity =
+        rankedIdentityCandidates[0] || null;
+
+    const secondIdentity =
+        rankedIdentityCandidates[1] || null;
+
+    const hasUniqueBest =
+        Boolean(bestIdentity) &&
+        (
+            !secondIdentity ||
+            bestIdentity.score - secondIdentity.score >= 100
+        );
+
+    console.log(
+        "[MOVINA IMDb CANDIDATE RANKING]",
+        JSON.stringify({
+            title: source.name,
+            year: rankingSourceYear,
+            type,
+            candidates: rankedIdentityCandidates.map(entry => ({
+                id: entry.candidate.id,
+                title: entry.candidate.name || "",
+                originalTitle:
+                    entry.candidate.original_name ||
+                    entry.candidate.original_title ||
+                    "",
+                year: entry.candidateYear,
+                score: entry.score
+            })),
+            selected:
+                hasUniqueBest
+                    ? bestIdentity.candidate.id
+                    : null
+        })
+    );
+
+    if (hasUniqueBest) {
         const verified =
             await movinaVerifyImdbIdentity(
                 source,
-                candidate.id,
-                type
+                bestIdentity.candidate.id,
+                type,
+                options
             );
 
         if (verified) {
+            console.log(
+                "[MOVINA IMDb RANKED IDENTITY PASS]",
+                JSON.stringify({
+                    title: source.name,
+                    imdbId: verified,
+                    score: bestIdentity.score
+                })
+            );
+
             return verified;
         }
-
-    } else {
+    } else if (rankedIdentityCandidates.length) {
         console.log(
-            "[MOVINA IMDb SEARCH SAFE FAIL]",
+            "[MOVINA IMDb RANKED IDENTITY AMBIGUOUS]",
             JSON.stringify({
                 title: source.name,
-                year: source.year,
-                candidates: matched.size,
-                type
+                candidateCount:
+                    rankedIdentityCandidates.length
             })
         );
     }
+
 
     // ========================================================
     // 3. TMDB FALLBACK — CHỈ CHẠY KHI CINEMETA THẤT BẠI
@@ -8995,6 +9804,7 @@ function movinaTmdbCandidateMatchesTitle(row) {
     );
 }
 
+
 function movinaTmdbCandidateMatchesYear(row) {
     const rawDate = String(
         type === "series"
@@ -9005,11 +9815,24 @@ function movinaTmdbCandidateMatchesYear(row) {
     const rowYear =
         Number(rawDate.slice(0, 4)) || 0;
 
+    if (!sourceYear) {
+        return false;
+    }
+
+    if (!rowYear) {
+        return options.allowMissingYear === true;
+    }
+
+    const tolerance = Math.max(
+        0,
+        Number(options.yearTolerance) || 0
+    );
+
     return (
-        sourceYear > 0 &&
-        rowYear === sourceYear
+        Math.abs(rowYear - sourceYear) <= tolerance
     );
 }
+
 
 function movinaTmdbCandidateValid(row) {
     const tmdbId = Number(row?.id);
@@ -9870,15 +10693,16 @@ if (tmdbCandidates.size !== 1) {
     // 3.4. XÁC MINH LẠI BẰNG CINEMETA
     // --------------------------------------------------------
 
-    const verified =
-        await movinaVerifyImdbIdentity(
-            source,
-            tmdbImdbId,
-            type,
-            {
-                trustedTmdbMatch: true
-            }
-        );
+const verified =
+    await movinaVerifyImdbIdentity(
+        source,
+        tmdbImdbId,
+        type,
+        {
+            ...options,
+            trustedTmdbMatch: true
+        }
+    );
 
     if (!verified) {
         return "";
@@ -13131,26 +13955,33 @@ if (
     }
 }
 
+
 // ========================================================
-// [STREMIO-012.05] BACKGROUND PREVIEW COMPLETION
+// [STREMIO-012.05] UNIVERSAL IMDb IDENTITY COMPLETION
+// [PROVIDERS: MOVINA]
+// 
+// - Áp dụng cho toàn bộ catalog VOD.
+// - Bao gồm cả kết quả Search.
+// - Không chặn catalog foreground.
+// - Tái sử dụng resolver, verification và cache hiện có.
+// - Không thay đổi poster, tên phim hoặc thứ tự.
 // ========================================================
 
-// Chỉ áp dụng cho 5 catalog VOD đã bật enrichment.
-// Không áp dụng cho Search MOVINA và IPTV.
+const MOVINA_UNIVERSAL_IMDB_CATALOGS = [
+    "pa_movies_trending",
+    "pa_series_trending",
+    "pa_tvb",
+    "pa_daily",
+    "pa_animation_new"
+];
 
 if (
-    enableCinemetaPreview &&
-    !searchQuery &&
-    [
-        "pa_movies_trending",
-        "pa_series_trending",
-        "pa_tvb",
-        "pa_daily",
-        "pa_animation_new"
-    ].includes(args.id)
+    MOVINA_UNIVERSAL_IMDB_CATALOGS.includes(args.id) &&
+    Array.isArray(items) &&
+    items.length > 0
 ) {
     const resolveBackgroundType = item => {
-        // Catalog có type cố định.
+
         if (
             forcedType === "movie" ||
             forcedType === "series"
@@ -13158,11 +13989,21 @@ if (
             return forcedType;
         }
 
-        // Catalog hỗn hợp: xác định riêng từng phim.
         return isSeriesItem(item)
             ? "series"
             : "movie";
     };
+
+    console.log(
+        "[MOVINA UNIVERSAL IMDb] BACKGROUND SCHEDULE:",
+        JSON.stringify({
+            catalog: args.id,
+            searchQuery: searchQuery || null,
+            items: items.length,
+            mode: "background",
+            identityResolver: "movinaResolveAndVerifyImdb"
+        })
+    );
 
     movinaSchedulePreviewCompletion(
         items,
@@ -13170,6 +14011,7 @@ if (
         resolveBackgroundType
     );
 }
+
 
 return {
     metas,
@@ -13869,6 +14711,11 @@ if (
 // IMDb ID thực tế mà MOVINA sẽ dùng làm meta ID.
 let imdbId = "";
 
+// Cinemeta gốc, dùng làm nguồn dự phòng khi PhimAPI
+// không tìm được kết quả phù hợp.
+let cinemetaFallbackMeta = null;
+let cinemetaFallbackType = "";
+
 // Trạng thái riêng cho từng Meta request.
 // Không để các request đồng thời dùng chung biến.
 let requestedSlug = "";
@@ -14060,6 +14907,8 @@ let metaId = rawId;
                     cinemetaRes.data?.meta || {};
 
                 if (cinemetaMeta.name) {
+cinemetaFallbackMeta = cinemetaMeta;
+cinemetaFallbackType = lookupType;
                     movieName =
                         cinemetaMeta.name;
 
@@ -14300,14 +15149,86 @@ console.log(
             };
 
         const normalizedName =
-            normalizeTitle(
-                movieName
-            );
+    normalizeTitle(
+        movieName
+    );
 
-        let item =
+// -------------------------------------------------
+// KIỂM TRA NĂM THEO CINEMETA GỐC
+// Không cho phim cùng tên nhưng khác năm được chọn.
+// -------------------------------------------------
+
+
+const cinemetaYearRaw =
+    cinemetaFallbackMeta?.year ||
+    cinemetaFallbackMeta?.releaseInfo ||
+    cinemetaFallbackMeta?.released ||
+    "";
+
+const cinemetaYearMatches = [
+    ...String(cinemetaYearRaw).matchAll(
+        /\b(?:19|20)\d{2}\b/g
+    )
+].map(match => Number(match[0]));
+
+const authoritativeCinemetaYear =
+    cinemetaYearMatches[0] || 0;
+
+const authoritativeCinemetaYearEnd =
+    cinemetaYearMatches.length > 1
+        ? cinemetaYearMatches[cinemetaYearMatches.length - 1]
+        : authoritativeCinemetaYear;
+
+const isCompatiblePhimApiCandidate = candidate => {
+
+    if (!authoritativeCinemetaYear) {
+        return true;
+    }
+
+    const candidateYear =
+        Number(
+            candidate?.year ||
+            candidate?.release_year ||
+            candidate?.releaseYear ||
+            0
+        );
+
+    if (!candidateYear) {
+        return false;
+    }
+
+    return (
+        candidateYear >= authoritativeCinemetaYear &&
+        candidateYear <= authoritativeCinemetaYearEnd
+    );
+};
+
+const identitySafeItems =
+    Array.isArray(items)
+        ? items.filter(isCompatiblePhimApiCandidate)
+        : [];
+
+console.log(
+    "[META PHIMAPI YEAR FILTER]",
+    JSON.stringify({
+        title: movieName,
+        imdbId,    
+sourceYear: cinemetaYearRaw || null,
+sourceYearStart: authoritativeCinemetaYear || null,
+sourceYearEnd: authoritativeCinemetaYearEnd || null,
+        before: Array.isArray(items) ? items.length : 0,
+        after: identitySafeItems.length
+    })
+);
+
+let item =
     requestedSlugItem ||
-    cachedPhimApiMatch ||
-    null;
+    (
+        cachedPhimApiMatch &&
+        isCompatiblePhimApiCandidate(cachedPhimApiMatch)
+            ? cachedPhimApiMatch
+            : null
+    );
 
 if (
     !item &&
@@ -14319,7 +15240,7 @@ if (
             // -------------------------------------------------
 
             item =
-                items.find(x => {
+                identitySafeItems.find(x => {
 
                     const name =
                         normalizeTitle(
@@ -14340,7 +15261,7 @@ if (
             if (!item) {
 
                 item =
-                    items.find(x => {
+                    identitySafeItems.find(x => {
 
                         const origin =
                             normalizeTitle(
@@ -14364,7 +15285,7 @@ if (
             if (!item) {
 
                 item =
-                    items.find(x => {
+                    identitySafeItems.find(x => {
 
                         const alternatives =
                             Array.isArray(
@@ -14392,29 +15313,111 @@ if (
 
            }
 
-        if (!item) {
+if (!item) {
 
-            console.log(
-                "[META] Không tìm thấy:",
-                movieName
-            );
+    const fallbackMeta =
+        cinemetaFallbackMeta || {};
 
-            return {
-                meta: {
-                    id:
-                        metaId,
+    const fallbackVideos =
+        args.type === "series" &&
+        cinemetaFallbackType === "series" &&
+        Array.isArray(fallbackMeta.videos)
+            ? fallbackMeta.videos
+                .map(video => {
 
-                    type:
-                        args.type === "series"
-                            ? "series"
-                            : "movie",
+                    const rawVideoId =
+                        String(video?.id || "");
 
-                    name:
-                        movieName
-                }
-            };
+                    const episodeMatch =
+                        rawVideoId.match(
+                            /^tt\d+:(\d+):(\d+)$/i
+                        );
 
+                    const seasonNumber =
+                        Number(
+                            video?.season ??
+                            episodeMatch?.[1]
+                        );
+
+                    const episodeNumber =
+                        Number(
+                            video?.episode ??
+                            episodeMatch?.[2]
+                        );
+
+                    if (
+                        !Number.isInteger(seasonNumber) ||
+                        seasonNumber < 0 ||
+                        !Number.isInteger(episodeNumber) ||
+                        episodeNumber < 1
+                    ) {
+                        return null;
+                    }
+
+                    return {
+                        ...video,
+
+                        id:
+                            metaId +
+                            ":" +
+                            seasonNumber +
+                            ":" +
+                            episodeNumber,
+
+                        season: seasonNumber,
+                        episode: episodeNumber
+                    };
+
+                })
+                .filter(Boolean)
+            : [];
+
+    console.log(
+        "[META PHIMAPI MISS; CINEMETA FALLBACK]",
+        JSON.stringify({
+            imdbId: metaId,
+            title:
+                fallbackMeta.name ||
+                movieName,
+            type: args.type,
+            sourceYear:
+                fallbackMeta.year ||
+                fallbackMeta.releaseInfo ||
+                null,
+            videoCount: fallbackVideos.length,
+            seasons: [
+                ...new Set(
+                    fallbackVideos.map(
+                        video => video.season
+                    )
+                )
+            ]
+        })
+    );
+
+    return {
+        meta: {
+            ...fallbackMeta,
+
+            id: metaId,
+
+            type:
+                args.type === "series"
+                    ? "series"
+                    : "movie",
+
+            name:
+                fallbackMeta.name ||
+                movieName,
+
+            videos:
+                args.type === "series"
+                    ? fallbackVideos
+                    : undefined
         }
+    };
+
+}
 
         console.log(
             "[META] Selected:",
@@ -15870,244 +16873,420 @@ console.log(
                         : undefined
                 );
 
+        
         // =====================================================
         // [STREMIO-013.17] [PROVIDERS: ALL] SERIES VIDEO METADATA
         //
-        // Stremio:
-        //   video.id = metaId:season:episode
+        // IMDb ID gốc:
+        //   meta.id = tt1234567
         //
-        // Nếu Cinemeta resolve được IMDb:
-        //   tt26258200:1:1
+        // Episode ID:
+        //   tt1234567:1:1
+        //   tt1234567:2:1
         //
-        // Nếu không:
-        //   vnwpsw:...:1:1
+        // Ưu tiên danh sách mùa/tập từ Cinemeta.
+        // PhimAPI chỉ là fallback nếu Cinemeta không có videos.
         // =====================================================
 
-        let videos =
-            undefined;
+        let videos = undefined;
 
-        if (
-            isSeries
-        ) {
+        if (isSeries) {
 
-            const episodeMap =
-                new Map();
+            let cinemetaSeriesMeta = null;
 
-            const episodeGroups =
-                Array.isArray(
-                    detail?.episodes
-                )
-                    ? detail.episodes
-                    : [];
+            // -------------------------------------------------
+            // A. LẤY CINEMETA SERIES META TỪ CACHE
+            // -------------------------------------------------
 
-            for (
-                const group
-                of episodeGroups
+            if (
+                /^tt\d+$/i.test(String(imdbId || "")) &&
+                metaType === "series"
             ) {
 
-                const serverData =
-                    Array.isArray(
-                        group?.server_data
-                    )
-                        ? group.server_data
-                        : [];
+                const identityCacheKey =
+                    metaType + ":" + imdbId;
 
-                for (
-                    const ep
-                    of serverData
+                const cachedIdentity =
+                    MOVINA_IMDB_IDENTITY_CACHE.get(
+                        identityCacheKey
+                    );
+
+                if (
+                    cachedIdentity &&
+                    cachedIdentity.expiresAt > Date.now()
                 ) {
 
-                    const rawEpisodeName =
-                        String(
-                            ep?.name ||
-                            ep?.slug ||
-                            ""
-                        ).trim();
-
-                    if (
-                        !rawEpisodeName
-                    ) {
-
-                        continue;
-
-                    }
-
-                    const match =
-                        rawEpisodeName.match(
-                            /(?:tập|tap|episode|ep)?\s*0*(\d+)\b/i
-                        );
-
-                    if (
-                        !match
-                    ) {
-
-                        continue;
-
-                    }
-
-                    const episodeNumber =
-                        Number(
-                            match[1]
-                        );
-
-                    if (
-                        !Number.isFinite(
-                            episodeNumber
-                        ) ||
-                        episodeNumber <= 0
-                    ) {
-
-                        continue;
-
-                    }
-
-                    if (
-                        !episodeMap.has(
-                            episodeNumber
-                        )
-                    ) {
-
-                        episodeMap.set(
-                            episodeNumber,
-                            {
-                                number:
-                                    episodeNumber,
-
-                                name:
-                                    rawEpisodeName,
-
-                                released:
-                                    ep?.released ||
-                                    ep?.air_date ||
-                                    ep?.release_date ||
-                                    ep?.created_at ||
-                                    null
-                            }
-                        );
-
+                    try {
+                        cinemetaSeriesMeta =
+                            await cachedIdentity.promise;
+                    } catch (error) {
+                        cinemetaSeriesMeta = null;
                     }
 
                 }
 
+                // -------------------------------------------------
+                // B. CACHE MISS → FETCH CINEMETA
+                // -------------------------------------------------
+
+                if (!cinemetaSeriesMeta) {
+
+                    const identityPromise = (async () => {
+
+                        try {
+
+                            const response =
+                                await axios.get(
+                                    "https://v3-cinemeta.strem.io/meta/series/" +
+                                    encodeURIComponent(imdbId) +
+                                    ".json",
+                                    {
+                                        timeout: 4500,
+
+                                        headers: {
+                                            "User-Agent": "Mozilla/5.0",
+                                            "Accept": "application/json"
+                                        }
+                                    }
+                                );
+
+                            return response.data?.meta || null;
+
+                        } catch (error) {
+
+                            console.log(
+                                "[META CINEMETA SERIES VIDEOS ERROR]:",
+                                JSON.stringify({
+                                    imdbId,
+                                    status:
+                                        error?.response?.status || 0,
+                                    message:
+                                        error?.message || String(error)
+                                })
+                            );
+
+                            return null;
+                        }
+
+                    })();
+
+                    MOVINA_IMDB_IDENTITY_CACHE.set(
+                        identityCacheKey,
+                        {
+                            expiresAt:
+                                Date.now() +
+                                MOVINA_IMDB_IDENTITY_CACHE_TTL,
+
+                            promise: identityPromise
+                        }
+                    );
+
+                    cinemetaSeriesMeta =
+                        await identityPromise;
+
+                    MOVINA_IMDB_IDENTITY_CACHE.set(
+                        identityCacheKey,
+                        {
+                            expiresAt:
+                                Date.now() +
+                                (
+                                    cinemetaSeriesMeta
+                                        ? MOVINA_IMDB_IDENTITY_CACHE_TTL
+                                        : MOVINA_IMDB_IDENTITY_FAIL_TTL
+                                ),
+
+                            promise:
+                                Promise.resolve(cinemetaSeriesMeta)
+                        }
+                    );
+                }
             }
 
             // -------------------------------------------------
-            // Năm fallback cho released
+            // C. ƯU TIÊN CINEMETA VIDEOS
             // -------------------------------------------------
 
-            const fallbackYear =
-                Number(
-                    detail?.year ||
-                    item?.year ||
-                    new Date().getFullYear()
+            const cinemetaSourceVideos =
+                Array.isArray(cinemetaSeriesMeta?.videos)
+                    ? cinemetaSeriesMeta.videos
+                    : [];
+
+            if (cinemetaSourceVideos.length > 0) {
+
+                videos = cinemetaSourceVideos
+                    .map(video => {
+
+                        const sourceId =
+                            String(video?.id || "").trim();
+
+                        const idMatch =
+                            sourceId.match(
+                                /^tt\d+:(\d+):(\d+)$/i
+                            );
+
+                        const seasonNumber =
+                            Number(video?.season) >= 0 &&
+                            Number.isInteger(Number(video?.season))
+                                ? Number(video.season)
+                                : (
+                                    idMatch
+                                        ? Number(idMatch[1])
+                                        : 1
+                                );
+
+                        const episodeNumber =
+                            Number(video?.episode) > 0 &&
+                            Number.isInteger(Number(video?.episode))
+                                ? Number(video.episode)
+                                : (
+                                    idMatch
+                                        ? Number(idMatch[2])
+                                        : 0
+                                );
+
+                        if (
+                            !Number.isInteger(seasonNumber) ||
+                            seasonNumber < 0 ||
+                            !Number.isInteger(episodeNumber) ||
+                            episodeNumber <= 0
+                        ) {
+                            return null;
+                        }
+
+                        // IMDb ID gốc không bị thay đổi.
+                        // Chỉ episode ID có thêm season và episode.
+                        const videoId =
+                            metaId +
+                            ":" +
+                            seasonNumber +
+                            ":" +
+                            episodeNumber;
+
+                        return {
+                            id: videoId,
+
+                            title:
+                                video?.title ||
+                                "Tập " + episodeNumber,
+
+                            released:
+                                video?.released ||
+                                undefined,
+
+                            season:
+                                seasonNumber,
+
+                            episode:
+                                episodeNumber
+                        };
+
+                    })
+                    .filter(Boolean);
+
+                // Loại ID tập trùng nhưng giữ các mùa khác nhau.
+                const uniqueVideos = new Map();
+
+                for (const video of videos) {
+
+                    if (!uniqueVideos.has(video.id)) {
+                        uniqueVideos.set(
+                            video.id,
+                            video
+                        );
+                    }
+                }
+
+                videos =
+                    Array.from(uniqueVideos.values())
+                        .sort(
+                            (a, b) =>
+                                a.season - b.season ||
+                                a.episode - b.episode
+                        );
+
+                console.log(
+                    "[META] CINEMETA SEASONS LOADED:",
+                    JSON.stringify({
+                        imdbId,
+                        count: videos.length,
+                        seasons: [
+                            ...new Set(
+                                videos.map(video => video.season)
+                            )
+                        ],
+                        sample: videos.slice(0, 12).map(video => ({
+                            id: video.id,
+                            season: video.season,
+                            episode: video.episode
+                        }))
+                    })
                 );
+            }
 
-            const fallbackReleased =
-                Number.isFinite(
-                    fallbackYear
-                )
-                    ? new Date(
-                        Date.UTC(
-                            fallbackYear,
-                            0,
-                            1
+            // -------------------------------------------------
+            // D. PHIMAPI FALLBACK
+            // Chỉ dùng khi Cinemeta không có videos.
+            // PhimAPI hiện tại chỉ cung cấp danh sách tập
+            // thông thường, không mặc định rằng có nhiều mùa.
+            // -------------------------------------------------
+
+            if (!videos || videos.length === 0) {
+
+                const episodeMap = new Map();
+
+                const episodeGroups =
+                    Array.isArray(detail?.episodes)
+                        ? detail.episodes
+                        : [];
+
+                for (const group of episodeGroups) {
+
+                    const serverData =
+                        Array.isArray(group?.server_data)
+                            ? group.server_data
+                            : [];
+
+                    for (const ep of serverData) {
+
+                        const rawEpisodeName =
+                            String(
+                                ep?.name ||
+                                ep?.slug ||
+                                ""
+                            ).trim();
+
+                        if (!rawEpisodeName) {
+                            continue;
+                        }
+
+                        const match =
+                            rawEpisodeName.match(
+                                /(?:tập|tap|episode|ep)?\s*0*(\d+)\b/i
+                            );
+
+                        if (!match) {
+                            continue;
+                        }
+
+                        const episodeNumber =
+                            Number(match[1]);
+
+                        if (
+                            !Number.isInteger(episodeNumber) ||
+                            episodeNumber <= 0
+                        ) {
+                            continue;
+                        }
+
+                        if (!episodeMap.has(episodeNumber)) {
+
+                            episodeMap.set(
+                                episodeNumber,
+                                {
+                                    number: episodeNumber,
+
+                                    name: rawEpisodeName,
+
+                                    released:
+                                        ep?.released ||
+                                        ep?.air_date ||
+                                        ep?.release_date ||
+                                        ep?.created_at ||
+                                        null
+                                }
+                            );
+                        }
+                    }
+                }
+
+                const fallbackYear =
+                    Number(
+                        detail?.year ||
+                        item?.year ||
+                        new Date().getFullYear()
+                    );
+
+                const fallbackReleased =
+                    Number.isFinite(fallbackYear)
+                        ? new Date(
+                            Date.UTC(fallbackYear, 0, 1)
+                        ).toISOString()
+                        : new Date().toISOString();
+
+                videos =
+                    Array.from(episodeMap.values())
+                        .sort(
+                            (a, b) =>
+                                a.number - b.number
                         )
-                    ).toISOString()
-                    : new Date().toISOString();
-
-            videos =
-                Array.from(
-                    episodeMap.values()
-                )
-                    .sort(
-                        (a, b) =>
-                            a.number -
-                            b.number
-                    )
-                    .map(
-                        ep => {
-
-                            const videoId =
-                                metaId +
-                                ":1:" +
-                                ep.number;
+                        .map(ep => {
 
                             let released =
                                 ep.released;
 
-                            if (
-                                released
-                            ) {
+                            if (released) {
 
                                 const parsedDate =
-                                    new Date(
-                                        released
-                                    );
+                                    new Date(released);
 
-                                if (
+                                released =
                                     !Number.isNaN(
                                         parsedDate.getTime()
                                     )
-                                ) {
-
-                                    released =
-                                        parsedDate.toISOString();
-
-                                } else {
-
-                                    released =
-                                        fallbackReleased;
-
-                                }
+                                        ? parsedDate.toISOString()
+                                        : fallbackReleased;
 
                             } else {
-
-                                released =
-                                    fallbackReleased;
-
+                                released = fallbackReleased;
                             }
 
                             return {
-
                                 id:
-                                    videoId,
+                                    metaId +
+                                    ":1:" +
+                                    ep.number,
 
                                 title:
-                                    "Tập " +
-                                    ep.number,
+                                    "Tập " + ep.number,
 
-                                released:
-                                    released,
+                                released,
 
-                                season:
-                                    1,
+                                season: 1,
 
-                                episode:
-                                    ep.number,
-
-                                number:
-                                    ep.number,
-
-                                name:
-                                    "Tập " +
-                                    ep.number
-
+                                episode: ep.number
                             };
+                        });
 
-                        }
-                    );
+                console.log(
+                    "[META] PHIMAPI SEASON 1 FALLBACK:",
+                    JSON.stringify({
+                        imdbId: imdbId || null,
+                        count: videos.length,
+                        season: 1
+                    })
+                );
+            }
 
             console.log(
-                "[META] Series episodes:",
-                videos.length
+                "[META] SERIES EPISODES FINAL:",
+                JSON.stringify({
+                    metaId,
+                    imdbId: imdbId || null,
+                    total: videos.length,
+                    seasons: [
+                        ...new Set(
+                            videos.map(video => video.season)
+                        )
+                    ],
+                    sample: videos.slice(0, 12).map(video => ({
+                        id: video.id,
+                        season: video.season,
+                        episode: video.episode
+                    }))
+                })
             );
-
-            console.log(
-                "[META] Video ID base:",
-                metaId
-            );
-
         }
+
 
         // =====================================================
         // [STREMIO-013.18] [PROVIDERS: ALL] SERIES META AND VIDEOS OUTPUT
@@ -20888,7 +22067,50 @@ console.log(
 //
 // ============================================================
 
-async function fetchNguonC(movieName) {
+// ============================================================
+// [CORE-IDENTITY-002] [PROVIDERS: ALL VOD]
+// NGUONC-COMPATIBLE SEARCH TITLE BUILDER
+// ============================================================
+
+function movinaBuildNguonCSearchTitles(
+    movieName,
+    titleVariants = []
+) {
+    const normalizeTitle = value =>
+        String(value || "")
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/đ/g, "d")
+            .replace(/[^\p{L}\p{N}]+/gu, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+
+    const variants = [
+        movieName,
+        ...(Array.isArray(titleVariants)
+            ? titleVariants
+            : [])
+    ];
+
+    return variants
+        .map(value =>
+            String(value || "")
+                .replace(/\s+/g, " ")
+                .trim()
+        )
+        .filter(Boolean)
+        .filter((value, index, array) =>
+            array.findIndex(
+                other =>
+                    normalizeTitle(other) ===
+                    normalizeTitle(value)
+            ) === index
+        )
+        .slice(0, 8);
+}
+
+async function fetchNguonC(movieName, options = {}) {
 
     const streams = [];
 
@@ -20907,196 +22129,352 @@ async function fetchNguonC(movieName) {
             movieName
         );
 
+
         // =================================================
-        // 14.1. SEARCH API
+        // 14.1. SEARCH API — TÌM BẰNG NHIỀU TÊN ĐÃ XÁC MINH
         // =================================================
 
-        const searchUrl =
-            "https://phim.nguonc.com/api/films/search?keyword=" +
-            encodeURIComponent(
-                String(movieName || "").trim()
+        const normalizeTitle = function (value) {
+            return String(value || "")
+                .toLowerCase()
+                .normalize("NFD")
+                .replace(/[\u0300-\u036f]/g, "")
+                .replace(/đ/g, "d")
+                // Giữ chữ Unicode để không làm mất tên Trung,
+                // Nhật, Hàn và các ngôn ngữ không dùng Latin.
+                .replace(/[^\p{L}\p{N}]+/gu, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+        };
+
+        const queryTitles =
+            movinaBuildNguonCSearchTitles(
+                movieName,
+                options.titleVariants
             );
 
         console.log(
-            "[NGUONC] Search URL:",
-            searchUrl
+            "[NGUONC] SEARCH TITLE VARIANTS:",
+            JSON.stringify(queryTitles)
         );
 
-        const searchResponse =
-            await axios.get(
-                searchUrl,
-                {
-                    timeout: 15000,
-
-                    headers: {
-                        "User-Agent":
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
-
-                        "Accept":
-                            "application/json,text/plain,*/*",
-
-                        "Referer":
-                            "https://phim.nguonc.com/"
-                    }
-                }
-            );
-
-        console.log(
-            "[NGUONC] Search HTTP:",
-            searchResponse.status
-        );
-
-        const searchData =
-            searchResponse.data;
-
-        // =================================================
-        // 14.2. LẤY DANH SÁCH KẾT QUẢ
-        // =================================================
-
-        let candidates = [];
-
-        if (
-            Array.isArray(
-                searchData?.data
-            )
-        ) {
-
-            candidates =
-                searchData.data;
-
-        } else if (
-            Array.isArray(
-                searchData?.items
-            )
-        ) {
-
-            candidates =
-                searchData.items;
-
-        } else if (
-            Array.isArray(
-                searchData?.data?.items
-            )
-        ) {
-
-            candidates =
-                searchData.data.items;
-
+        if (queryTitles.length === 0) {
+            console.log("[NGUONC] No usable search title");
+            return streams;
         }
 
+        const searchResponses = await Promise.allSettled(
+            queryTitles.map(async queryTitle => {
+                const searchUrl =
+                    "https://phim.nguonc.com/api/films/search?keyword=" +
+                    encodeURIComponent(queryTitle);
+
+                console.log(
+                    "[NGUONC] Search URL:",
+                    searchUrl
+                );
+
+                return await axios.get(
+                    searchUrl,
+                    {
+                        timeout: 15000,
+                        headers: {
+                            "User-Agent":
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+                            "Accept":
+                                "application/json,text/plain,*/*",
+                            "Referer":
+                                "https://phim.nguonc.com/"
+                        }
+                    }
+                );
+            })
+        );
+
+        const candidateMap = new Map();
+
+        for (const result of searchResponses) {
+            if (result.status !== "fulfilled") {
+                console.log(
+                    "[NGUONC] Search variant failed:",
+                    result.reason?.response?.status ||
+                    result.reason?.message ||
+                    result.reason
+                );
+                continue;
+            }
+
+            const searchResponse = result.value;
+
+            console.log(
+                "[NGUONC] Search HTTP:",
+                searchResponse.status
+            );
+
+            const searchData = searchResponse.data;
+            let items = [];
+
+            if (Array.isArray(searchData?.data)) {
+                items = searchData.data;
+            } else if (Array.isArray(searchData?.items)) {
+                items = searchData.items;
+            } else if (Array.isArray(searchData?.data?.items)) {
+                items = searchData.data.items;
+            }
+
+            for (const item of items) {
+                const slug = String(item?.slug || "").trim();
+                const itemName = String(
+                    item?.name ||
+                    item?.origin_name ||
+                    item?.original_name ||
+                    item?.title ||
+                    ""
+                ).trim();
+
+                const key =
+                    slug ||
+                    normalizeTitle(itemName);
+
+                if (key && !candidateMap.has(key)) {
+                    candidateMap.set(key, item);
+                }
+            }
+        }
+
+        const candidates = Array.from(candidateMap.values());
+
         console.log(
-            "[NGUONC] Search results:",
+            "[NGUONC] UNIQUE SEARCH RESULTS:",
             candidates.length
         );
 
-        if (
-            candidates.length === 0
-        ) {
-
-            console.log(
-                "[NGUONC] No search results"
-            );
-
+        if (candidates.length === 0) {
+            console.log("[NGUONC] No search results from all title variants");
             return streams;
-
         }
 
         // =================================================
-        // 14.3. NORMALIZE TITLE
+        // 14.2. XÁC MINH NĂM, LOẠI VÀ TÊN PHIM
         // =================================================
 
-        const normalizeTitle =
-            function (value) {
+        const targetTitles = queryTitles
+            .map(normalizeTitle)
+            .filter(Boolean);
 
-                return String(
-                    value || ""
-                )
-                    .toLowerCase()
-                    .normalize("NFD")
-                    .replace(
-                        /[\u0300-\u036f]/g,
-                        ""
-                    )
-                    .replace(
-                        /[^a-z0-9]+/g,
-                        " "
-                    )
-                    .replace(
-                        /\s+/g,
-                        " "
-                    )
-                    .trim();
+        const targetYear = Number(options.year) || 0;
+        const targetType = String(options.type || "").toLowerCase();
 
-            };
+        const targetIsSeries =
+            targetType === "series" ||
+            targetType.includes("series");
 
-        const wantedTitle =
-            normalizeTitle(
-                movieName
-            );
+        const targetIsMovie =
+            targetType === "movie" ||
+            targetType.includes("movie");
 
-        // =================================================
-        // 14.4. CHỌN PHIM
-        // =================================================
+        const getCandidateYear = item => {
+            const rawYear =
+                item?.year ||
+                item?.release_year ||
+                item?.releaseInfo ||
+                item?.released ||
+                "";
 
-        let selectedMovie =
-            null;
+            const match = String(rawYear).match(/\b(19|20)\d{2}\b/);
+            return match ? Number(match[0]) : 0;
+        };
 
-        // Exact normalized match
-        selectedMovie =
-            candidates.find(
-                function (item) {
+        const getCandidateType = item => {
+            return String(
+                item?.type ||
+                item?.movie_type ||
+                item?.content_type ||
+                item?.category ||
+                ""
+            ).toLowerCase();
+        };
 
-                    return (
-                        normalizeTitle(
-                            item?.name
-                        ) ===
-                        wantedTitle
-                    );
+        const candidateMatchesType = item => {
+            const candidateType = getCandidateType(item);
 
-                }
-            );
+            // Không có thông tin loại phim thì không tự suy đoán.
+            if (!candidateType) return true;
 
-        // Nếu không có exact match,
-        // thử title chứa nhau
-        if (
-            !selectedMovie
-        ) {
-
-            selectedMovie =
-                candidates.find(
-                    function (item) {
-
-                        const candidateTitle =
-                            normalizeTitle(
-                                item?.name
-                            );
-
-                        return (
-                            candidateTitle &&
-                            (
-                                candidateTitle.includes(
-                                    wantedTitle
-                                ) ||
-                                wantedTitle.includes(
-                                    candidateTitle
-                                )
-                            )
-                        );
-
-                    }
+            const saysSeries =
+                /series|tv|phim bo|truyen hinh|truyền hình/.test(
+                    candidateType
                 );
 
+            const saysMovie =
+                /movie|single|phim le|phim lẻ|dien anh|điện ảnh/.test(
+                    candidateType
+                );
+
+            if (targetIsSeries && saysMovie && !saysSeries) {
+                return false;
+            }
+
+            if (targetIsMovie && saysSeries && !saysMovie) {
+                return false;
+            }
+
+            return true;
+        };
+
+        const scoreCandidate = item => {
+            const candidateTitles = [
+                item?.name,
+                item?.origin_name,
+                item?.original_name,
+                item?.title
+            ]
+                .map(normalizeTitle)
+                .filter(Boolean);
+
+            if (candidateTitles.length === 0) return -1;
+
+            // Nếu NguonC có IMDb ID thì không nhận một ID khác.
+            const candidateImdb = String(
+                item?.imdb_id ||
+                item?.imdbId ||
+                item?.imdb ||
+                ""
+            ).trim();
+
+            const wantedImdb = String(options.imdbId || "").trim();
+
+            if (
+                wantedImdb &&
+                /^tt\d+$/i.test(candidateImdb) &&
+                candidateImdb.toLowerCase() !== wantedImdb.toLowerCase()
+            ) {
+                return -1;
+            }
+
+            // Nếu có năm ở cả hai phía, bắt buộc phải trùng năm.
+            const candidateYear = getCandidateYear(item);
+
+            if (
+                targetYear &&
+                candidateYear &&
+                candidateYear !== targetYear
+            ) {
+                return -1;
+            }
+
+            if (!candidateMatchesType(item)) {
+                return -1;
+            }
+
+            let bestScore = -1;
+
+            for (const candidateTitle of candidateTitles) {
+                for (const targetTitle of targetTitles) {
+                    if (candidateTitle === targetTitle) {
+                        bestScore = Math.max(bestScore, 100);
+                        continue;
+                    }
+
+                    // Chỉ chấp nhận chứa nhau khi tên đủ dài,
+                    // tránh khớp nhầm những tên quá ngắn.
+                    if (
+                        Math.min(
+                            candidateTitle.length,
+                            targetTitle.length
+                        ) >= 6 &&
+                        (
+                            candidateTitle.includes(targetTitle) ||
+                            targetTitle.includes(candidateTitle)
+                        )
+                    ) {
+                        bestScore = Math.max(bestScore, 80);
+                        continue;
+                    }
+
+                    const candidateWords = new Set(
+                        candidateTitle.split(" ").filter(Boolean)
+                    );
+
+                    const targetWords = new Set(
+                        targetTitle.split(" ").filter(Boolean)
+                    );
+
+                    if (
+                        candidateWords.size >= 2 &&
+                        targetWords.size >= 2
+                    ) {
+                        let overlap = 0;
+
+                        for (const word of targetWords) {
+                            if (candidateWords.has(word)) {
+                                overlap++;
+                            }
+                        }
+
+                        const similarity =
+                            overlap /
+                            Math.max(candidateWords.size, targetWords.size);
+
+                        if (similarity >= 0.8) {
+                            bestScore = Math.max(bestScore, 60);
+                        }
+                    }
+                }
+            }
+
+            return bestScore;
+        };
+
+        const rankedCandidates = candidates
+            .map(item => ({
+                item,
+                score: scoreCandidate(item),
+                year: getCandidateYear(item)
+            }))
+            .filter(entry => entry.score >= 0)
+            .sort((a, b) => {
+                if (b.score !== a.score) {
+                    return b.score - a.score;
+                }
+
+                // Khi cùng điểm, ưu tiên ứng viên có năm xác minh được.
+                if (targetYear) {
+                    const aYearMatch = a.year === targetYear ? 1 : 0;
+                    const bYearMatch = b.year === targetYear ? 1 : 0;
+
+                    return bYearMatch - aYearMatch;
+                }
+
+                return 0;
+            });
+
+        let selectedMovie =
+            rankedCandidates[0]?.item || null;
+
+        console.log(
+            "[NGUONC] MATCH DIAGNOSTICS:",
+            JSON.stringify({
+                targetTitle: movieName,
+                titleVariants: queryTitles,
+                targetYear,
+                targetType,
+                candidateCount: candidates.length,
+                acceptedCount: rankedCandidates.length,
+                selectedScore: rankedCandidates[0]?.score || 0,
+                selectedName: selectedMovie?.name || "",
+                selectedYear: selectedMovie?.year || ""
+            })
+        );
+
+        // Không còn lấy candidates[0] khi không xác minh được.
+        if (!selectedMovie) {
+            console.log(
+                "[NGUONC] REJECTED: không tìm được phim khớp tên/năm/loại."
+            );
+            return streams;
         }
 
-        // Cuối cùng dùng kết quả đầu tiên
-        if (
-            !selectedMovie
-        ) {
-
-            selectedMovie =
-                candidates[0];
-
-        }
 
         console.log(
             "[NGUONC] Selected:",
@@ -21183,6 +22561,29 @@ async function fetchNguonC(movieName) {
             detailData?.data?.item ||
             detailData?.data ||
             {};
+
+        // =================================================
+        // [NGUONC IDENTITY BRIDGE] PUBLISH SELECTED DETAIL
+        // Không chặn quá trình lấy stream NguonC.
+        // =================================================
+
+        if (typeof options.onCanonicalIdentity === "function") {
+            Promise.resolve()
+                .then(() =>
+                    options.onCanonicalIdentity({
+                        selectedMovie,
+                        detailMovie: movie,
+                        type: targetType,
+                        slug: movieSlug
+                    })
+                )
+                .catch(error => {
+                    console.log(
+                        "[NGUONC CANONICAL ID CALLBACK ERROR]:",
+                        error?.message || error
+                    );
+                });
+        }
 
         const rawEpisodes =
             movie?.episodes ||
@@ -21607,7 +23008,7 @@ async function kkphimGetMetadataTitleVariants(
                 ...basic,
                 ...KKPHIM_TITLE_VARIANT_CACHE.get(cacheKey)
             ])
-        ].slice(0, 12);
+        ].slice(0, 24);
     }
 
     const variants = [];
@@ -21621,14 +23022,25 @@ async function kkphimGetMetadataTitleVariants(
             {
                 ?item skos:altLabel ?label .
             }
-            FILTER(
-                LANG(?label) IN (
-                    "en", "vi", "ja", "zh", "ko",
-                    "fr", "de", "es", "pt", "ru"
-                )
-            )
-        }
-        LIMIT 30
+FILTER(
+    LANG(?label) IN (
+        "en", "vi", "ja", "zh", "ko",
+        "fr", "de", "es", "pt", "ru"
+    )
+    && STRLEN(STR(?label)) >= 2
+)
+ORDER BY
+    IF(
+        LANG(?label) = "vi",
+        0,
+        IF(
+            LANG(?label) = "en",
+            1,
+            IF(LANG(?label) = "ja", 2, 3)
+        )
+    )
+    LCASE(STR(?label))
+LIMIT 40
     `;
 
     try {
@@ -21665,7 +23077,7 @@ async function kkphimGetMetadataTitleVariants(
                     kkphimNormalizeTitle(title)
                 )
             )
-        ].slice(0, 8);
+        ].slice(0, 12);
 
         KKPHIM_TITLE_VARIANT_CACHE.set(
             cacheKey,
@@ -21694,6 +23106,1085 @@ async function kkphimGetMetadataTitleVariants(
     }
 }
 
+
+/* =====================================================
+   MOVINA — ORIGINAL RELEASE YEAR FROM WIKIDATA
+   Tra bằng IMDb ID đã xác minh.
+   Lấy năm phát hành sớm nhất của tác phẩm.
+   ===================================================== */
+
+const MOVINA_WIKIDATA_ORIGINAL_YEAR_CACHE = new Map();
+
+async function movinaGetWikidataOriginalReleaseYear(imdbId) {
+    const id = String(imdbId || "")
+        .trim()
+        .toLowerCase();
+
+    if (!/^tt\d+$/i.test(id)) {
+        return 0;
+    }
+
+    if (MOVINA_WIKIDATA_ORIGINAL_YEAR_CACHE.has(id)) {
+        return MOVINA_WIKIDATA_ORIGINAL_YEAR_CACHE.get(id);
+    }
+
+    const query = `
+        SELECT ?date WHERE {
+            ?item wdt:P345 "${id}" .
+            ?item wdt:P577 ?date .
+        }
+        ORDER BY ASC(?date)
+        LIMIT 20
+    `;
+
+    try {
+        const response = await axios.get(
+            "https://query.wikidata.org/sparql",
+            {
+                params: {
+                    query,
+                    format: "json"
+                },
+                timeout: 5000,
+                headers: {
+                    "User-Agent": "MOVINA/1.0",
+                    "Accept": "application/sparql-results+json"
+                }
+            }
+        );
+
+        const rows =
+            response.data?.results?.bindings || [];
+
+        const years = rows
+            .map(row => {
+                const value = String(
+                    row?.date?.value || ""
+                );
+
+                const match = value.match(
+                    /\b(?:19|20)\d{2}\b/
+                );
+
+                return match ? Number(match[0]) : 0;
+            })
+            .filter(year =>
+                year >= 1900 && year <= 2100
+            );
+
+        const originalYear = years.length
+            ? Math.min(...years)
+            : 0;
+
+        MOVINA_WIKIDATA_ORIGINAL_YEAR_CACHE.set(
+            id,
+            originalYear
+        );
+
+        console.log(
+            "[MOVINA WIKIDATA ORIGINAL YEAR]:",
+            JSON.stringify({
+                imdbId: id,
+                datesFound: years.length,
+                years,
+                originalYear
+            })
+        );
+
+        return originalYear;
+
+    } catch (error) {
+        console.log(
+            "[MOVINA WIKIDATA ORIGINAL YEAR ERROR]:",
+            {
+                imdbId: id,
+                status: error?.response?.status || 0,
+                message: error?.message || String(error)
+            }
+        );
+
+        return 0;
+    }
+}
+
+/* ============================================================
+   [CORE-IDENTITY-001] MOVINA UNIVERSAL TITLE IDENTITY
+   [PROVIDERS: NGUONC]
+   ============================================================ */
+
+async function movinaBuildUniversalTitleIdentity(options = {}) {
+    const primaryTitle = String(
+        options.title || ""
+    ).trim();
+
+    const year = Number(options.year) || 0;
+
+    const type =
+        options.type === "series"
+            ? "series"
+            : "movie";
+
+    const metadata = options.metadata || {};
+    const cachedItem = options.cachedItem || {};
+
+    const flattenTitles = values => {
+        const result = [];
+
+        const add = value => {
+            if (!value) return;
+
+            if (Array.isArray(value)) {
+                value.forEach(add);
+                return;
+            }
+
+            if (typeof value === "object") {
+                add(
+                    value.name ||
+                    value.title ||
+                    value.value ||
+                    value.label
+                );
+                return;
+            }
+
+            if (typeof value === "string") {
+                const text = value.trim();
+
+                if (text) result.push(text);
+            }
+        };
+
+        values.forEach(add);
+
+        return result;
+    };
+
+    const sourceTitles = flattenTitles([
+        primaryTitle,
+
+        metadata.name,
+        metadata.title,
+        metadata.origin_name,
+        metadata.original_name,
+        metadata.originalName,
+        metadata.english_name,
+        metadata.title_en,
+        metadata.en_name,
+
+        metadata.aliases,
+        metadata.aka,
+        metadata.alternative_names,
+        metadata.alternative_titles,
+        metadata.other_names,
+        metadata.also_known_as,
+
+        cachedItem.name,
+        cachedItem.title,
+        cachedItem.origin_name,
+        cachedItem.original_name,
+        cachedItem.english_name,
+        cachedItem.aliases,
+        cachedItem.alternative_names
+    ]);
+
+    const source = {
+        ...cachedItem,
+        ...metadata,
+
+        name:
+            metadata.name ||
+            metadata.title ||
+            primaryTitle,
+
+        origin_name:
+            metadata.origin_name ||
+            metadata.original_name ||
+            cachedItem.origin_name ||
+            cachedItem.original_name ||
+            "",
+
+        year:
+            year ||
+            metadata.year ||
+            cachedItem.year ||
+            0,
+
+        aliases: sourceTitles,
+        alternative_names: sourceTitles
+    };
+
+    const normalize = value =>
+        kkphimNormalizeTitle(value);
+
+    const uniqueTitles = values => {
+        const seen = new Set();
+        const result = [];
+
+        for (const value of values) {
+            const title = String(value || "")
+                .replace(/\s+/g, " ")
+                .trim();
+
+            const key = normalize(title);
+
+            if (
+                !key ||
+                key.length < 2 ||
+                key.length > 200 ||
+                seen.has(key)
+            ) {
+                continue;
+            }
+
+            seen.add(key);
+            result.push(title);
+        }
+
+        return result;
+    };
+
+    let imdbId = "";
+
+    const possibleIds = [
+        options.imdbId,
+        metadata.id,
+        metadata.imdb_id,
+        metadata.imdbId,
+        metadata.imdb?.id,
+        cachedItem.imdb_id,
+        cachedItem.imdbId,
+        cachedItem.imdb?.id
+    ];
+
+    for (const value of possibleIds) {
+        const match = String(value || "")
+            .trim()
+            .match(/^tt\d+$/i);
+
+        if (match) {
+            imdbId = match[0].toLowerCase();
+            break;
+        }
+    }
+
+
+    // IMDb ID có sẵn cũng phải được xác minh với metadata.
+    if (imdbId) {
+        try {
+imdbId = await movinaVerifyImdbIdentity(
+    source,
+    imdbId,
+    type,
+    {
+        yearTolerance: 1,
+        allowMissingYear: true,
+        ignoreTypeMismatch: true
+    }
+) || "";
+        } catch (error) {
+            console.log(
+                "[MOVINA UNIVERSAL IDENTITY] IMDb VERIFY ERROR:",
+                error?.message || error
+            );
+
+            imdbId = "";
+        }
+    }
+
+    // Nếu thiếu IMDb ID, dùng cơ chế xác minh chung
+    // đã có của MOVINA. Không tự nhận ID chỉ từ tên gần giống.
+    if (!imdbId) {
+        try {
+imdbId = await movinaResolveAndVerifyImdb(
+    source,
+    source,
+    type,
+    {
+        yearTolerance: 1,
+        allowMissingYear: true,
+        ignoreTypeMismatch: true
+    }
+);
+
+            imdbId = String(imdbId || "")
+                .trim()
+                .toLowerCase();
+
+        } catch (error) {
+            console.log(
+                "[MOVINA UNIVERSAL IDENTITY] IMDb RESOLVE ERROR:",
+                error?.message || error
+            );
+
+            imdbId = "";
+        }
+    }
+
+    if (!/^tt\d+$/i.test(imdbId)) {
+        imdbId = "";
+    }
+
+    
+let cinemetaTitles = [];
+let cinemetaYear = 0;
+
+// Đọc metadata Cinemeta bằng IMDb đã xác minh.
+// Lấy cả năm phát hành gốc để NguonC Client đối chiếu.
+if (imdbId) {
+    try {
+        const response = await axios.get(
+            "https://v3-cinemeta.strem.io/meta/" +
+                type +
+                "/" +
+                encodeURIComponent(imdbId) +
+                ".json",
+            {
+                timeout: 4500,
+                headers: {
+                    "User-Agent": "Mozilla/5.0",
+                    "Accept": "application/json"
+                }
+            }
+        );
+
+        const meta = response.data?.meta || {};
+
+        cinemetaTitles = flattenTitles([
+            meta.name,
+            meta.title,
+            meta.original_name,
+            meta.originalName,
+            meta.english_name,
+            meta.aliases,
+            meta.aka,
+            meta.alternative_names,
+            meta.alternative_titles,
+            meta.other_names
+        ]);
+
+        
+// Ưu tiên ngày phát hành thực tế.
+// meta.year chỉ là phương án dự phòng.
+const rawReleaseDate =
+    meta.released ||
+    meta.release_date ||
+    meta.releaseInfo ||
+    "";
+
+const releaseDateMatch = String(rawReleaseDate).match(
+    /\b(?:19|20)\d{2}\b/
+);
+
+const rawMetaYear = String(meta.year || "");
+
+const metaYearMatch = rawMetaYear.match(
+    /\b(?:19|20)\d{2}\b/
+);
+
+cinemetaYear = releaseDateMatch
+    ? Number(releaseDateMatch[0])
+    : (
+        metaYearMatch
+            ? Number(metaYearMatch[0])
+            : 0
+    );
+
+console.log(
+    "[MOVINA UNIVERSAL IDENTITY] CINEMETA YEAR:",
+    JSON.stringify({
+        imdbId,
+        released: meta.released || null,
+        release_date: meta.release_date || null,
+        releaseInfo: meta.releaseInfo || null,
+        metaYear: meta.year || null,
+        selectedIdentityYear: cinemetaYear || year || 0
+    })
+);
+
+
+    } catch (error) {
+        console.log(
+            "[MOVINA UNIVERSAL IDENTITY] CINEMETA ERROR:",
+            imdbId,
+            error?.response?.status ||
+                error?.message ||
+                error
+        );
+    }
+}
+
+
+let wikidataOriginalReleaseYear = 0;
+
+// Chỉ dùng năm phát hành gốc Wikidata cho phim lẻ.
+// Không thay đổi năm series hoặc năm mùa.
+if (imdbId && type === "movie") {
+    wikidataOriginalReleaseYear =
+        await movinaGetWikidataOriginalReleaseYear(imdbId);
+}
+
+    let wikidataTitles = [];
+
+    // Chỉ lấy alias Wikidata khi đã có IMDb ID.
+    if (imdbId) {
+        try {
+            wikidataTitles =
+                await kkphimGetMetadataTitleVariants(
+                    primaryTitle,
+                    imdbId,
+                    year
+                );
+        } catch (error) {
+            console.log(
+                "[MOVINA UNIVERSAL IDENTITY] WIKIDATA ERROR:",
+                error?.message || error
+            );
+        }
+    }
+
+
+// Tạo biến thể cơ bản từ tên chính và một số tên nguồn.
+// Không để biến thể tự sinh chiếm chỗ alias đa ngôn ngữ.
+const basicVariants = [
+    ...kkphimBuildBasicTitleVariants(primaryTitle),
+
+    ...sourceTitles
+        .slice(0, 4)
+        .flatMap(title =>
+            kkphimBuildBasicTitleVariants(title)
+        )
+];
+
+// Wikidata trả về cả biến thể cơ bản của tên gốc.
+// Tách chúng ra để ưu tiên các alias ngôn ngữ thực sự.
+const primaryBasicKeys = new Set(
+    kkphimBuildBasicTitleVariants(primaryTitle)
+        .map(normalize)
+);
+
+// =====================================================
+// NGUONC — VERIFIED IMDB TITLE ALIASES
+// Chỉ bổ sung tên thay thế cho đúng IMDb ID.
+// Không thay đổi nhận diện hoặc xác minh phim khác.
+// =====================================================
+
+const MOVINA_TRUSTED_IMDB_ALIASES = {
+    "tt0245429": [
+        "Vùng Đất Linh Hồn",
+        "千と千尋の神隠し",
+        "Sen to Chihiro no Kamikakushi"
+    ]
+};
+
+const imdbSpecificAliases =
+    MOVINA_TRUSTED_IMDB_ALIASES[
+        String(imdbId || "").toLowerCase()
+    ] || [];
+
+const wikidataAliases = [
+    ...new Set([
+        ...wikidataTitles.filter(
+            title => !primaryBasicKeys.has(normalize(title))
+        ),
+        ...imdbSpecificAliases
+    ])
+];
+
+// Thứ tự ưu tiên:
+// 1. Tên chính
+// 2. Tên Cinemeta
+// 3. Alias đa ngôn ngữ từ Wikidata
+// 4. Alias trong metadata và cache
+// 5. Biến thể tự sinh
+const titles = uniqueTitles([
+    primaryTitle,
+    ...cinemetaTitles,
+    ...wikidataAliases,
+    ...sourceTitles,
+    ...basicVariants
+]).slice(0, 24);
+
+
+    console.log(
+        "[MOVINA UNIVERSAL TITLE IDENTITY]",
+        JSON.stringify({
+            primaryTitle,
+            year,
+            type,
+            imdbId: imdbId || null,
+            sourceTitleCount: sourceTitles.length,
+            cinemetaTitleCount: cinemetaTitles.length,
+            wikidataTitleCount: wikidataTitles.length,
+            finalTitleCount: titles.length,
+            titles
+        })
+    );
+
+    
+return {
+    imdbId,
+    titles,
+
+    // Phim lẻ: Wikidata → Cinemeta → MOVINA.
+    // Phim bộ: giữ nguyên năm MOVINA.
+    identityYear:
+        type === "movie"
+            ? (
+                wikidataOriginalReleaseYear ||
+                cinemetaYear ||
+                year ||
+                0
+            )
+            : (year || 0)
+};
+
+
+}
+
+// ============================================================
+// [CORE-IDENTITY-003] [PROVIDERS: ALL VOD]
+// SHARED PROVIDER CANDIDATE IDENTITY VALIDATOR
+// ============================================================
+
+function movinaValidateProviderCandidate(
+    candidate,
+    identity = {},
+    options = {}
+) {
+    if (!candidate || typeof candidate !== "object") {
+        return {
+            accepted: false,
+            reason: "invalid_candidate"
+        };
+    }
+
+    const normalize = value =>
+        String(value || "")
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/đ/g, "d")
+            .replace(/[^\p{L}\p{N}]+/gu, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+
+    const extractYear = value => {
+        const match = String(value || "").match(
+            /\b(?:19|20)\d{2}\b/
+        );
+
+        return match ? Number(match[0]) : 0;
+    };
+
+    const expectedTitles = [
+        identity.title,
+        ...(Array.isArray(identity.titles)
+            ? identity.titles
+            : []),
+        ...(Array.isArray(options.titleVariants)
+            ? options.titleVariants
+            : [])
+    ]
+        .map(normalize)
+        .filter(Boolean);
+
+    const uniqueExpectedTitles = [
+        ...new Set(expectedTitles)
+    ];
+
+    if (!uniqueExpectedTitles.length) {
+        return {
+            accepted: false,
+            reason: "missing_expected_titles"
+        };
+    }
+
+    const candidateTitles = [
+        candidate.title,
+        candidate.name,
+        candidate.origin_name,
+        candidate.original_name,
+        candidate.originalTitle
+    ]
+        .filter(value => typeof value === "string")
+        .map(normalize)
+        .filter(Boolean);
+
+    if (!candidateTitles.length) {
+        return {
+            accepted: false,
+            reason: "missing_candidate_title"
+        };
+    }
+
+    // Không dùng includes() hoặc fuzzy matching để xác nhận.
+    // Tên gần giống chỉ có giá trị tìm kiếm, không đủ chứng minh
+    // hai kết quả là cùng một tác phẩm.
+    const matchedTitle = candidateTitles.find(title =>
+        uniqueExpectedTitles.includes(title)
+    );
+
+    if (!matchedTitle) {
+        return {
+            accepted: false,
+            reason: "title_mismatch",
+            candidateTitles,
+            expectedTitles: uniqueExpectedTitles
+        };
+    }
+
+    const expectedYear = Number(
+        identity.identityYear ||
+        identity.year ||
+        options.year ||
+        0
+    );
+
+    const candidateYear =
+        Number(
+            candidate.year ||
+            candidate.release_year ||
+            candidate.releaseYear ||
+            0
+        ) ||
+        extractYear(candidate.title) ||
+        extractYear(candidate.name) ||
+        extractYear(candidate.url);
+
+    // Chỉ kết luận lệch năm khi cả hai phía đều có năm.
+    // Không tự suy ra năm của ứng viên khi website không cung cấp.
+    if (
+        expectedYear > 0 &&
+        candidateYear > 0 &&
+        expectedYear !== candidateYear
+    ) {
+        return {
+            accepted: false,
+            reason: "year_mismatch",
+            expectedYear,
+            candidateYear,
+            matchedTitle
+        };
+    }
+
+    const expectedImdbId = String(
+        identity.imdbId || ""
+    ).trim().toLowerCase();
+
+    const candidateImdbId = String(
+        candidate.imdb_id ||
+        candidate.imdbId ||
+        candidate.imdb?.id ||
+        ""
+    ).trim().toLowerCase();
+
+    if (
+        /^tt\d+$/i.test(expectedImdbId) &&
+        /^tt\d+$/i.test(candidateImdbId) &&
+        expectedImdbId !== candidateImdbId
+    ) {
+        return {
+            accepted: false,
+            reason: "imdb_mismatch",
+            expectedImdbId,
+            candidateImdbId
+        };
+    }
+
+    return {
+        accepted: true,
+        reason: "identity_match",
+        matchedTitle,
+        expectedYear,
+        candidateYear
+    };
+}
+
+
+// ============================================================
+// [CORE-IDENTITY-004] [PROVIDERS: ALL VOD]
+// UNIVERSAL PROVIDER SEARCH CONTEXT
+// ============================================================
+//
+// Chuẩn hóa dữ liệu tìm kiếm dùng chung cho mọi provider.
+// Không gọi API, không tạo request mạng.
+// Không tự sinh alias chưa được xác minh.
+// Không trộn Season với Part/Cour.
+//
+
+function movinaBuildProviderSearchContext(
+    identity = {},
+    options = {}
+) {
+    const normalize = value =>
+        String(value || "")
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/đ/g, "d")
+            .replace(/[^\p{L}\p{N}]+/gu, " ")
+            .replace(/\s+/g, " ")
+            .trim();
+
+    const flattenTitles = values => {
+        const result = [];
+
+        const add = value => {
+            if (!value) return;
+
+            if (Array.isArray(value)) {
+                value.forEach(add);
+                return;
+            }
+
+            if (typeof value === "object") {
+                add(
+                    value.name ||
+                    value.title ||
+                    value.value ||
+                    value.label
+                );
+                return;
+            }
+
+            if (typeof value === "string") {
+                const title = value
+                    .replace(/\s+/g, " ")
+                    .trim();
+
+                if (title) {
+                    result.push(title);
+                }
+            }
+        };
+
+        values.forEach(add);
+
+        return result;
+    };
+
+    const primaryTitle = String(
+        options.title ||
+        identity.title ||
+        identity.titles?.[0] ||
+        ""
+    ).trim();
+
+    // Thứ tự ưu tiên:
+    // 1. Tên đang được Stremio yêu cầu.
+    // 2. Tên trong Universal Identity.
+    // 3. Alias bổ sung từ metadata/cache của provider.
+    const rawTitles = flattenTitles([
+        primaryTitle,
+        identity.titles,
+        options.titleVariants
+    ]);
+
+    const seen = new Set();
+    const titles = [];
+
+    for (const title of rawTitles) {
+        const key = normalize(title);
+
+        if (
+            !key ||
+            key.length < 2 ||
+            key.length > 200 ||
+            seen.has(key)
+        ) {
+            continue;
+        }
+
+        seen.add(key);
+        titles.push(title);
+
+        if (titles.length >= 24) {
+            break;
+        }
+    }
+
+    const requestedYear =
+        Number(options.year) || 0;
+
+    const identityYear =
+        Number(
+            identity.identityYear ||
+            identity.year ||
+            requestedYear ||
+            0
+        );
+
+    const imdbId = String(
+        identity.imdbId ||
+        options.imdbId ||
+        ""
+    ).trim().toLowerCase();
+
+    const type =
+        options.type === "series" ||
+        identity.type === "series"
+            ? "series"
+            : "movie";
+
+    const seasonNumber =
+        Number(options.seasonNumber) || 0;
+
+    const episodeNumber =
+        Number(options.episodeNumber) || 0;
+
+    return {
+        primaryTitle:
+            primaryTitle || titles[0] || "",
+
+        titles,
+
+        // Danh sách tên tìm kiếm chung.
+        // Provider tự quyết định số truy vấn phù hợp
+        // với giới hạn của website/API riêng.
+        searchTitles: [...titles],
+
+        imdbId:
+            /^tt\d+$/i.test(imdbId)
+                ? imdbId
+                : "",
+
+        // Năm yêu cầu từ metadata Stremio.
+        requestedYear,
+
+        // Năm đã được Universal Identity xác định.
+        identityYear,
+
+        type,
+
+        seasonNumber,
+
+        episodeNumber
+    };
+}
+
+// ============================================================
+// [CORE-021] [PROVIDERS: KKPHIM, VSMOV]
+// SEASON SEARCH AND CANDIDATE IDENTITY
+// ============================================================
+
+function movinaBuildSeasonSearchVariants(title, seasonNumber) {
+    const base = String(title || "").trim();
+    const season = Number(seasonNumber) || 0;
+
+    if (!base || season < 1) {
+        return [];
+    }
+
+    const padded = String(season).padStart(2, "0");
+
+    const ordinalSuffix =
+        season % 100 >= 11 && season % 100 <= 13
+            ? "th"
+            : season % 10 === 1
+                ? "st"
+                : season % 10 === 2
+                    ? "nd"
+                    : season % 10 === 3
+                        ? "rd"
+                        : "th";
+
+    return [
+        `${base} Phần ${season}`,
+        `${base} phần ${season}`,
+        `${base} Mùa ${season}`,
+        `${base} Season ${season}`,
+        `${base} S${padded}`,
+        `${base} S${season}`,
+        `${base} Season ${padded}`,
+        `${base} ${season}${ordinalSuffix} Season`
+    ];
+}
+
+
+function movinaDetectSeasonNumber(values = []) {
+    const text = (Array.isArray(values) ? values : [values])
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d");
+
+    const patterns = [
+        /\b0*(\d{1,2})(?:st|nd|rd|th)[\s._-]*season\b/i,
+        /\bseason[\s._-]*0*(\d{1,2})\b/i,
+        /\bph[aâ]n[\s._-]*0*(\d{1,2})\b/i,
+        /\bmu[aù][\s._-]*0*(\d{1,2})\b/i,
+        /\bs[\s._-]*0*(\d{1,2})\b/i
+    ];
+
+    for (const pattern of patterns) {
+        const match = text.match(pattern);
+
+        if (match) {
+            const season = Number(match[1]) || 0;
+
+            if (season >= 1 && season <= 50) {
+                return season;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+// ============================================================
+// [CORE-021.02] [PROVIDERS: ANIMEHAY]
+// DETECT SEASON PART / COUR
+// Phân biệt Season 2 với Season 2 Part 2.
+// ============================================================
+
+function movinaDetectSeasonPartNumber(values = []) {
+    const text = (
+        Array.isArray(values) ? values : [values]
+    )
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d");
+
+    const patterns = [
+        /\b(?:season|s)\s*0*\d+\s*(?:part|pt|cour)\s*0*(\d{1,2})\b/i,
+        /\b(?:part|pt|cour)\s*0*(\d{1,2})\b/i,
+        /\b0*(\d{1,2})(?:st|nd|rd|th)\s*cour\b/i,
+        /\bsplit[\s_-]*cour\s*0*(\d{1,2})\b/i
+    ];
+
+    for (const pattern of patterns) {
+        const match = text.match(pattern);
+
+        if (match) {
+            const part = Number(match[1]) || 0;
+
+            if (part >= 1 && part <= 20) {
+                return part;
+            }
+        }
+    }
+
+    return 0;
+}
+
+
+function movinaGetSeasonMatchStatus(values, requestedSeason) {
+    const target = Number(requestedSeason) || 0;
+
+    if (target < 1) {
+        return "not_applicable";
+    }
+
+    const detected = movinaDetectSeasonNumber(values);
+
+    if (!detected) {
+        return "unknown";
+    }
+
+    return detected === target
+        ? "match"
+        : "mismatch";
+}
+
+// ============================================================
+// [CORE-021.01] [PROVIDERS: KKPHIM]
+// VERIFIED GLOBAL EPISODE FROM STREMIO METADATA
+// ============================================================
+
+function movinaBuildKKPhimSeasonContext(
+    metadata,
+    seasonNumber,
+    episodeNumber
+) {
+    const season = Number(seasonNumber) || 0;
+    const episode = Number(episodeNumber) || 1;
+
+    const videos = Array.isArray(metadata?.videos)
+        ? metadata.videos
+        : [];
+
+    if (season < 1 || episode < 1 || !videos.length) {
+        return {
+            verified: false,
+            globalEpisode: 0,
+            previousSeasonCounts: {}
+        };
+    }
+
+    const seasonEpisodes = new Map();
+
+    for (const video of videos) {
+        const s = Number(video?.season) || 0;
+        const e = Number(video?.episode) || 0;
+
+        if (s < 1 || e < 1 || s > season) {
+            continue;
+        }
+
+        if (!seasonEpisodes.has(s)) {
+            seasonEpisodes.set(s, new Set());
+        }
+
+        seasonEpisodes.get(s).add(e);
+    }
+
+    const previousSeasonCounts = {};
+    let globalEpisode = episode;
+
+    for (let s = 1; s < season; s++) {
+        const episodes = seasonEpisodes.get(s);
+
+        if (!episodes || !episodes.size) {
+            return {
+                verified: false,
+                globalEpisode: 0,
+                previousSeasonCounts
+            };
+        }
+
+        const sorted = [...episodes].sort((a, b) => a - b);
+        const maxEpisode = sorted[sorted.length - 1];
+
+        // Chỉ chấp nhận danh sách liên tục từ tập 1.
+        if (
+            maxEpisode !== sorted.length ||
+            sorted.some((value, index) => value !== index + 1)
+        ) {
+            return {
+                verified: false,
+                globalEpisode: 0,
+                previousSeasonCounts
+            };
+        }
+
+        previousSeasonCounts[s] = maxEpisode;
+        globalEpisode += maxEpisode;
+    }
+
+    console.log(
+        "[KKPHIM] VERIFIED GLOBAL EPISODE:",
+        {
+            season,
+            episode,
+            globalEpisode,
+            previousSeasonCounts
+        }
+    );
+
+    return {
+        verified: true,
+        globalEpisode,
+        previousSeasonCounts
+    };
+}
+
 async function fetchKKPhim(
     movieName,
     movieYear = 0,
@@ -21701,8 +24192,11 @@ async function fetchKKPhim(
     episodeNumber = 0,
     streamType = "movie",
     imdbId = "",
-    titleVariants = []
-) {
+    titleVariants = [],
+    seasonContext = null
+)
+
+ {
 
     const streams = [];
 
@@ -21743,8 +24237,13 @@ let movie = null;
 
 let imdbEpisodes = null;
 
+
 if (
-    imdbId
+    imdbId &&
+    !(
+        streamType === "series" &&
+        Number(seasonNumber) > 0
+    )
 ) {
 
     const imdbUrl =
@@ -21900,7 +24399,11 @@ if (
 if (
     !movie &&
     imdbId &&
-    movieYear
+    movieYear &&
+    !(
+        streamType === "series" &&
+        Number(seasonNumber) > 0
+    )
 ) {
 
     const yearUrl =
@@ -22106,12 +24609,39 @@ const suppliedTitleVariants = [
     )
 ];
 
+
+const requestedSeasonTerms =
+    streamType === "series" && Number(seasonNumber) > 0
+        ? [
+            ...movinaBuildSeasonSearchVariants(
+                movieName,
+                seasonNumber
+            ),
+            ...suppliedTitleVariants.flatMap(title =>
+                movinaBuildSeasonSearchVariants(
+                    title,
+                    seasonNumber
+                )
+            )
+        ]
+        : [];
+
 let uniqueSearchTerms = [
     ...new Set([
+        ...requestedSeasonTerms,
         ...kkphimBuildBasicTitleVariants(movieName),
         ...suppliedTitleVariants
     ])
-].slice(0, 12);
+].slice(0, 20);
+
+console.log(
+    "[KKPHIM] SEASON-AWARE SEARCH TERMS:",
+    JSON.stringify({
+        requestedSeason: seasonNumber,
+        seasonTerms: requestedSeasonTerms,
+        searchTerms: uniqueSearchTerms
+    })
+);
 
 console.log(
     "[KKPHIM] MOVINA TITLE VARIANTS:",
@@ -22193,43 +24723,157 @@ console.log(
     // Lượt 1: tìm bằng tên gốc và biến thể cú pháp.
     items = await searchKKPhimTerms(uniqueSearchTerms);
 
-    /*
-     * Lượt 2: chỉ khi lượt đầu không trả kết quả,
-     * thử tên thay thế từ metadata chung.
-     */
-    if (!items.length) {
-        console.log(
-            "[KKPHIM] BASIC SEARCH EMPTY; TRY METADATA ALIASES"
-        );
+    
+/*
+ * Lượt 2:
+ * Nếu kết quả tìm kiếm ban đầu không có ứng viên
+ * phù hợp với tên và năm yêu cầu, tìm thêm alias
+ * từ metadata IMDb/Wikidata.
+ *
+ * Không được bỏ qua alias chỉ vì API trả về
+ * một số kết quả không liên quan.
+ */
 
-        const metadataTerms =
-            await kkphimGetMetadataTitleVariants(
-                movieName,
-                imdbId,
-                movieYear
+const hasYearTitleCandidate = items.some(item => {
+    const candidateYear =
+        Number(item?.year) || 0;
+
+    const requestedYear =
+        Number(movieYear) || 0;
+
+    const yearCompatible =
+        !requestedYear ||
+        !candidateYear ||
+        candidateYear === requestedYear;
+
+    if (!yearCompatible) return false;
+
+    const candidateTitles = [
+        item?.name,
+        item?.origin_name
+    ]
+        .map(kkphimNormalizeTitle)
+        .filter(Boolean);
+
+    return candidateTitles.some(candidateTitle =>
+        uniqueSearchTerms.some(term => {
+            const searchTitle =
+                kkphimNormalizeTitle(term);
+
+            if (!searchTitle) return false;
+
+            return (
+                candidateTitle === searchTitle ||
+                (
+                    candidateTitle.length >= 8 &&
+                    searchTitle.length >= 8 &&
+                    (
+                        candidateTitle.includes(searchTitle) ||
+                        searchTitle.includes(candidateTitle)
+                    )
+                )
             );
+        })
+    );
+});
 
-        uniqueSearchTerms = [
-            ...new Set([
-                ...uniqueSearchTerms,
-                ...metadataTerms
-            ])
-        ].slice(0, 12);
+if (!hasYearTitleCandidate) {
 
-        const basicKeys = new Set(
-            kkphimBuildBasicTitleVariants(movieName)
-                .map(kkphimNormalizeTitle)
+    console.log(
+        "[KKPHIM] NO YEAR + TITLE CANDIDATE; TRY METADATA ALIASES"
+    );
+
+    const metadataTerms =
+        await kkphimGetMetadataTitleVariants(
+            movieName,
+            imdbId,
+            movieYear
         );
 
-        const aliasTerms = uniqueSearchTerms.filter(
-            term => !basicKeys.has(kkphimNormalizeTitle(term))
+    const basicKeys = new Set(
+        kkphimBuildBasicTitleVariants(movieName)
+            .map(kkphimNormalizeTitle)
+    );
+
+    const aliasTerms = [
+        ...new Set(metadataTerms)
+    ].filter(term =>
+        !basicKeys.has(
+            kkphimNormalizeTitle(term)
+        )
+    );
+
+// Đưa alias vào bộ từ khóa chấm điểm.
+// Nếu không, kết quả tìm bằng tên thay thế sẽ bị
+// loại ở bước ranking vì chỉ so với tên ban đầu.
+uniqueSearchTerms = [
+    ...new Set([
+        ...uniqueSearchTerms,
+        ...aliasTerms
+    ])
+];
+
+console.log(
+    "[KKPHIM] RANKING TERMS WITH ALIASES:",
+    uniqueSearchTerms
+);
+
+    if (aliasTerms.length) {
+
+        console.log(
+            "[KKPHIM] ALIAS SEARCH TERMS:",
+            aliasTerms
         );
 
-        if (aliasTerms.length) {
-            console.log("[KKPHIM] Alias search terms:", aliasTerms);
-            items = await searchKKPhimTerms(aliasTerms);
+        const aliasItems =
+            await searchKKPhimTerms(aliasTerms);
+
+        // Gộp kết quả hai lượt, không làm mất
+        // những ứng viên đã tìm được trước đó.
+        const mergedItems = new Map();
+
+        for (const item of [
+            ...items,
+            ...aliasItems
+        ]) {
+
+            const key = String(
+                item?.slug ||
+                item?._id ||
+                item?.id ||
+                `${item?.name || ""}|${item?.year || ""}`
+            ).trim();
+
+            if (
+                key &&
+                !mergedItems.has(key)
+            ) {
+                mergedItems.set(key, item);
+            }
         }
+
+        items = [
+            ...mergedItems.values()
+        ];
+
+        console.log(
+            "[KKPHIM] ALIAS MERGED:",
+            {
+                aliasTerms,
+                aliasCount: aliasItems.length,
+                totalCount: items.length
+            }
+        );
+
+    } else {
+
+        console.log(
+            "[KKPHIM] NO ADDITIONAL METADATA ALIASES"
+        );
+
     }
+
+}
 
     console.log("[KKPHIM] MERGED SEARCH RESULTS:", {
         terms: uniqueSearchTerms,
@@ -22339,24 +24983,85 @@ console.log(
             score -= 1500;
         }
 
-        if (streamType === "series" && type === "series") {
-            score += 500;
+        
+if (streamType === "series" && type === "series") {
+    score += 500;
+}
+
+const seasonStatus =
+    streamType === "series" && Number(seasonNumber) > 0
+        ? movinaGetSeasonMatchStatus(
+            [
+                item?.name,
+                item?.origin_name,
+                item?.original_name,
+                item?.slug
+            ],
+            seasonNumber
+        )
+        : "not_applicable";
+
+if (seasonStatus === "match") {
+    score += 10000;
+} else if (seasonStatus === "mismatch") {
+    score -= 10000;
+}
+
+return {
+    item,
+    score,
+    index,
+    titleMatched,
+    seasonStatus
+};
+
+    
+    }).filter(candidate => {
+        // Không chọn ứng viên nếu tên không khớp.
+        if (!candidate.titleMatched) {
+            return false;
         }
 
-        return {
-            item,
-            score,
-            index,
-            titleMatched
-        };
-    }).filter(candidate => {
-        // Không bao giờ chọn phim chỉ vì trùng năm.
-        if (!candidate.titleMatched) {
+        // IMDb là định danh ưu tiên cao nhất.
+        // Nếu cả MOVINA và KKPhim đều có IMDb ID,
+        // hai ID bắt buộc phải giống nhau.
+        const requestedImdb =
+            String(imdbId || "")
+                .trim()
+                .toLowerCase();
+
+        const candidateImdb =
+            String(
+                candidate.item?.imdb?.id ||
+                candidate.item?.imdb_id ||
+                candidate.item?.imdbId ||
+                ""
+            )
+                .trim()
+                .toLowerCase();
+
+        if (
+            requestedImdb.startsWith("tt") &&
+            candidateImdb.startsWith("tt") &&
+            requestedImdb !== candidateImdb
+        ) {
+            console.log(
+                "[KKPHIM] REJECT IMDb MISMATCH:",
+                {
+                    requestedImdb,
+                    candidateImdb,
+                    name: candidate.item?.name,
+                    year: candidate.item?.year,
+                    slug: candidate.item?.slug
+                }
+            );
+
             return false;
         }
 
         return true;
     });
+
 
     ranked.sort((a, b) => {
         if (b.score !== a.score) {
@@ -22409,76 +25114,143 @@ console.log(
             )
     );
 
-    // =================================================
-    // 15.4 CHỌN PHIM THEO TITLE + YEAR
-    // =================================================
+    
+// =================================================
+// 15.4 SEASON-AWARE CANDIDATE SELECTION
+// =================================================
 
-    if (
-        streamType === "series" &&
-        movieYear
-    ) {
+if (
+    streamType === "series" &&
+    Number(seasonNumber) > 0
+) {
+    const seasonMatches = ranked.filter(
+        candidate =>
+            candidate.seasonStatus === "match"
+    );
 
-        const yearMatched =
-            ranked.filter(
-                candidate =>
-                    Number(
-                        candidate?.item?.year
-                    ) === Number(
-                        movieYear
-                    )
+    const seasonUnknown = ranked.filter(
+        candidate =>
+            candidate.seasonStatus === "unknown"
+    );
+
+    console.log(
+        "[KKPHIM] SEASON CANDIDATES:",
+        JSON.stringify({
+            requestedSeason: seasonNumber,
+            exactSeasonMatches: seasonMatches.map(x => ({
+                name: x.item?.name,
+                year: x.item?.year,
+                slug: x.item?.slug
+            })),
+            unknownSeasonCandidates: seasonUnknown.map(x => ({
+                name: x.item?.name,
+                year: x.item?.year,
+                slug: x.item?.slug
+            }))
+        })
+    );
+
+    if (seasonMatches.length > 0) {
+        movie = seasonMatches[0].item;
+
+    } else {
+        // Chấp nhận ứng viên UNKNOWN nếu tên và năm khớp.
+        // Việc xác minh mùa sẽ được thực hiện ở trang chi tiết.
+
+        const normalizedRequested =
+            kkphimNormalizeTitle(movieName);
+
+        const verifiedUnknown = seasonUnknown.filter(candidate => {
+            const item = candidate.item || {};
+
+            const candidateTitles = [
+                item?.name,
+                item?.origin_name,
+                item?.original_name
+            ]
+                .filter(Boolean)
+                .map(kkphimNormalizeTitle);
+
+            const exactTitleMatch =
+                candidateTitles.includes(normalizedRequested);
+
+            const candidateYear =
+                Number(item?.year) || 0;
+
+            const yearMatches =
+                !movieYear ||
+                !candidateYear ||
+                candidateYear === Number(movieYear);
+
+            const candidateType =
+    String(item?.type || "")
+        .toLowerCase()
+        .trim();
+
+const typeMatches = [
+    "series",
+    "hoathinh",
+    "hoat-hinh",
+    "hoat_hinh",
+    "anime"
+].includes(candidateType);
+
+            return (
+                exactTitleMatch &&
+                yearMatches &&
+                typeMatches
             );
+        });
 
-        console.log(
-            "[KKPHIM] Year matched candidates:",
-            yearMatched.map(
-                x => ({
-                    name:
-                        x.item?.name,
+        if (verifiedUnknown.length > 0) {
+            movie = verifiedUnknown[0].item;
 
-                    origin_name:
-                        x.item?.origin_name,
-
-                    year:
-                        x.item?.year,
-
-                    type:
-                        x.item?.type,
-
-                    score:
-                        x.score
-                })
-            )
-        );
-
-        if (
-            yearMatched.length
-        ) {
-
-            movie =
-                yearMatched[0]?.item;
+            console.log(
+                "[KKPHIM] UNKNOWN SEASON ACCEPTED FOR DETAIL VERIFICATION:",
+                {
+                    name: movie?.name,
+                    year: movie?.year,
+                    slug: movie?.slug,
+                    requestedSeason: seasonNumber
+                }
+            );
 
         } else {
-
-            console.log(
-                "[KKPHIM] NO EXACT YEAR MATCH:",
-                movieYear
-            );
-
-            console.log(
-                "[KKPHIM] Refusing mismatched version."
+            console.warn(
+                "[KKPHIM] NO SAFE SEASON CANDIDATE",
+                {
+                    requestedSeason: seasonNumber,
+                    movieName
+                }
             );
 
             return streams;
-
         }
-
-    } else {
-
-        movie =
-            ranked[0]?.item;
-
     }
 
+
+} else if (
+    streamType === "series" &&
+    movieYear
+) {
+    const yearMatched = ranked.filter(
+        candidate =>
+            Number(candidate?.item?.year) === Number(movieYear)
+    );
+
+    if (yearMatched.length) {
+        movie = yearMatched[0].item;
+    } else {
+        console.log(
+            "[KKPHIM] NO EXACT YEAR MATCH:",
+            movieYear
+        );
+
+        return streams;
+    }
+
+} else {
+    movie = ranked[0]?.item;
 }
 
 // -------------------------------------------------
@@ -22749,58 +25521,131 @@ const episodes =
                 // E. SERIES → CHỈ LẤY EPISODE ĐƯỢC YÊU CẦU
                 // =================================================
 
-                const targetEpisode =
-                    Number(
-                        episodeNumber
-                    ) || 1;
+               const targetEpisode =
+    Number(episodeNumber) || 1;
 
-                const matchedEpisode =
-                    serverData.find(
-                        (
-                            ep,
-                            episodeIndex
-                        ) => {
+const detailSeason =
+    movinaDetectSeasonNumber([
+        movieData?.name,
+        movieData?.origin_name,
+        movieData?.original_name,
+        movieData?.title
+    ]);
 
-                            const episodeName =
-                                String(
-                                    ep?.name ||
-                                    ep?.slug ||
-                                    ""
-                                ).trim();
+const serverSeason =
+    movinaDetectSeasonNumber([
+        serverName
+    ]);
 
-                            // ---------------------------------
-                            // Ưu tiên đọc số tập từ tên
-                            // ---------------------------------
+const explicitSeason =
+    serverSeason || detailSeason;
 
-                            const match =
-                                episodeName.match(
-                                    /(?:tập|tap|episode|ep\.?|part|phần)\s*0*(\d+)/i
-                                );
+let globalTargetEpisode = 0;
 
-                            if (
-                                match
-                            ) {
+if (
+    streamType === "series" &&
+    Number(seasonNumber) > 1 &&
+    !explicitSeason
+) {
+    if (
+        seasonContext?.verified === true &&
+        Number(seasonContext?.globalEpisode) > 0
+    ) {
+        globalTargetEpisode =
+            Number(seasonContext.globalEpisode);
 
-                                return (
-                                    Number(
-                                        match[1]
-                                    ) ===
-                                    targetEpisode
-                                );
+    } else {
+        console.warn(
+            "[KKPHIM] GLOBAL EPISODE NOT VERIFIED - REFUSING WRONG EPISODE",
+            {
+                movieName,
+                seasonNumber,
+                episodeNumber
+            }
+        );
 
-                            }
+        return;
+    }
+}
 
-                            // ---------------------------------
-                            // Fallback theo vị trí mảng
-                            // ---------------------------------
+console.log(
+    "[KKPHIM] DETAIL SEASON VERIFICATION:",
+    {
+        movie: movieData?.name,
+        requestedSeason: seasonNumber,
+        detailSeason,
+        serverSeason,
+        explicitSeason,
+        targetEpisode,
+        globalTargetEpisode
+    }
+);
 
-                            return (
-                                episodeIndex + 1
-                            ) ===
-                            targetEpisode;
+const matchedEpisode =
+    serverData.find((ep, episodeIndex) => {
 
-                        }
-                    );
+        const episodeName = String(
+            ep?.name ||
+            ep?.slug ||
+            ep?.filename ||
+            ""
+        ).trim();
+
+        const structured =
+            episodeName.match(
+                /\bS\s*0*(\d+)\s*E\s*0*(\d+)/i
+            );
+
+        if (structured) {
+            return (
+                Number(structured[1]) === Number(seasonNumber) &&
+                Number(structured[2]) === targetEpisode
+            );
+        }
+
+        const episodeSeason =
+            movinaDetectSeasonNumber([
+                episodeName
+            ]);
+
+        if (
+            episodeSeason > 0 &&
+            episodeSeason !== Number(seasonNumber)
+        ) {
+            return false;
+        }
+
+        const effectiveSeason =
+            episodeSeason ||
+            explicitSeason;
+
+        const numberMatch =
+            episodeName.match(
+                /(?:tập|tap|episode|ep\.?|part)\s*0*(\d+)/i
+            ) ||
+            episodeName.match(/^\s*0*(\d+)\s*$/);
+
+        const detectedEpisode = numberMatch
+            ? Number(numberMatch[1])
+            : episodeIndex + 1;
+
+        // Trang chi tiết hoặc server đã xác định mùa.
+        if (effectiveSeason > 0) {
+            return (
+                effectiveSeason === Number(seasonNumber) &&
+                detectedEpisode === targetEpisode
+            );
+        }
+
+        // Danh sách tập liên tục toàn series.
+        if (Number(seasonNumber) > 1) {
+            return (
+                detectedEpisode === globalTargetEpisode
+            );
+        }
+
+        return detectedEpisode === targetEpisode;
+    });
 
                 if (
                     !matchedEpisode
@@ -22897,6 +25742,8 @@ const episodes =
         );
 
         return streams;
+
+    }
 
     } catch (e) {
 
@@ -24230,7 +27077,9 @@ async function fetchVSMov(
     movieYear = 0,
     seasonNumber = 0,
     episodeNumber = 0,
-    streamType = "movie"
+    streamType = "movie",
+    canonicalIdentityWaiter = null,
+    canonicalIdentityMatcher = null
 ) {
 
     // =====================================================
@@ -24530,6 +27379,8 @@ const toStremioStream = stream => {
 
     const streams = [];
 
+let nguoncCanonicalIdentity = null;
+
     try {
 
         console.log("========================================");
@@ -24545,14 +27396,33 @@ const toStremioStream = stream => {
             return streams;
         }
 
+// Lấy identity NguonC đã xác minh trước khi chọn ứng viên.
+// Hàm waiter có giới hạn chờ 500ms, không chờ vô hạn.
+nguoncCanonicalIdentity =
+    typeof canonicalIdentityWaiter === "function"
+        ? await canonicalIdentityWaiter()
+        : null;
+
+console.log(
+    "[VSMOV] CANONICAL IDENTITY:",
+    nguoncCanonicalIdentity
+        ? {
+            imdbId: nguoncCanonicalIdentity.imdbId || "",
+            title: nguoncCanonicalIdentity.title || "",
+            titles: nguoncCanonicalIdentity.titles || [],
+            year: nguoncCanonicalIdentity.year || 0
+        }
+        : null
+);
+
         // =====================================================
         // [PRV-VSMOV.07] [PROVIDERS: VSMOV] TITLE VARIANTS
         // =====================================================
 
+
         const titleVariants = [];
 
         const addVariant = value => {
-
             const text =
                 String(value || "").trim();
 
@@ -24564,12 +27434,48 @@ const toStremioStream = stream => {
             }
         };
 
-        addVariant(movieName);
+        // Dùng chung bộ tạo từ khóa tương thích NguonC.
+        // Giữ giới hạn 6 alias như logic VSMOV trước đây.
+        const sharedSearchTitles =
+            movinaBuildNguonCSearchTitles(
+                movieName,
+                Array.isArray(nguoncCanonicalIdentity?.titles)
+                    ? nguoncCanonicalIdentity.titles.slice(0, 6)
+                    : []
+            );
+
+        for (const title of sharedSearchTitles) {
+            addVariant(title);
+        }
+
+        // Giữ nguyên các biến thể tìm kiếm theo mùa.
+        if (
+            streamType === "series" &&
+            Number(seasonNumber) > 0
+        ) {
+            for (
+                const variant of movinaBuildSeasonSearchVariants(
+                    movieName,
+                    seasonNumber
+                )
+            ) {
+                addVariant(variant);
+            }
+        }
+
+        console.log(
+            "[VSMOV] SEASON SEARCH VARIANTS:",
+            {
+                requestedSeason: seasonNumber,
+                variants: titleVariants
+            }
+        );
 
         console.log(
             "[VSMOV] Title variants:",
             titleVariants
         );
+
 
         // =====================================================
         // [PRV-VSMOV.08] [PROVIDERS: VSMOV] SEARCH
@@ -24688,13 +27594,28 @@ const toStremioStream = stream => {
                 .trim();
         };
 
-        const inputTitle =
-            cleanTitle(movieName);
+                // =====================================================
+        // [PRV-VSMOV.10.01] [PROVIDERS: VSMOV]
+        // RANKING TITLE VARIANTS
+        // =====================================================
+        // Xếp hạng theo tên chính và các alias đã được
+        // NguonC xác minh, không đưa biến thể Season vào đây.
 
-        const inputWords =
-            inputTitle
-                .split(" ")
-                .filter(Boolean);
+        const rankingTitleVariants = [
+            ...new Set(
+                [
+                    movieName,
+                    ...sharedSearchTitles
+                ]
+                    .map(cleanTitle)
+                    .filter(Boolean)
+            )
+        ];
+
+        console.log(
+            "[VSMOV] RANKING TITLE VARIANTS:",
+            rankingTitleVariants
+        );
 
         // =====================================================
         // [PRV-VSMOV.11] [PROVIDERS: VSMOV] CANDIDATE RANKING
@@ -24730,69 +27651,87 @@ const toStremioStream = stream => {
                     const normalizedSlug =
                         cleanTitle(itemSlug);
 
+                                       // -------------------------------------------------
+                    // TITLE SCORING — PRIMARY + VERIFIED ALIASES
+                    // -------------------------------------------------
+
                     let score = 0;
+                    let matchedTitleVariant = "";
 
-                    if (
-                        normalizedName ===
-                        inputTitle
-                    ) {
-                        score += 1000;
-                    }
-
-                    if (
-                        normalizedOrigin ===
-                        inputTitle
-                    ) {
-                        score += 950;
-                    }
-
-                    if (
-                        normalizedName.includes(
-                            inputTitle
-                        )
-                    ) {
-                        score += 500;
-                    }
-
-                    if (
-                        inputTitle.includes(
-                            normalizedName
-                        )
-                    ) {
-                        score += 400;
-                    }
-
-                    if (
-                        normalizedOrigin.includes(
-                            inputTitle
-                        )
-                    ) {
-                        score += 450;
-                    }
-
-                    let overlap = 0;
+                    let bestTitleScore = -Infinity;
 
                     for (
-                        const word of inputWords
+                        const inputTitle of rankingTitleVariants
                     ) {
+                        const inputWords =
+                            inputTitle
+                                .split(" ")
+                                .filter(Boolean);
+
+                        let currentScore = 0;
 
                         if (
-                            word.length < 2
+                            normalizedName === inputTitle
                         ) {
-                            continue;
+                            currentScore += 1000;
                         }
 
                         if (
-                            normalizedName.includes(word) ||
-                            normalizedOrigin.includes(word) ||
-                            normalizedSlug.includes(word)
+                            normalizedOrigin === inputTitle
                         ) {
-                            overlap++;
+                            currentScore += 950;
+                        }
+
+                        if (
+                            normalizedName.includes(inputTitle)
+                        ) {
+                            currentScore += 500;
+                        }
+
+                        if (
+                            inputTitle.includes(normalizedName)
+                        ) {
+                            currentScore += 400;
+                        }
+
+                        if (
+                            normalizedOrigin.includes(inputTitle)
+                        ) {
+                            currentScore += 450;
+                        }
+
+                        let overlap = 0;
+
+                        for (
+                            const word of inputWords
+                        ) {
+                            if (word.length < 2) {
+                                continue;
+                            }
+
+                            if (
+                                normalizedName.includes(word) ||
+                                normalizedOrigin.includes(word) ||
+                                normalizedSlug.includes(word)
+                            ) {
+                                overlap++;
+                            }
+                        }
+
+                        currentScore += overlap * 25;
+
+                        if (
+                            currentScore > bestTitleScore
+                        ) {
+                            bestTitleScore = currentScore;
+                            matchedTitleVariant = inputTitle;
                         }
                     }
 
-                    score +=
-                        overlap * 25;
+                    score += Math.max(
+                        0,
+                        bestTitleScore
+                    );
 
                     const itemYear =
                         Number(
@@ -24817,13 +27756,33 @@ const toStremioStream = stream => {
                         }
                     }
 
-                    return {
-                        item,
-                        score,
-                        itemYear,
-                        normalizedName,
-                        normalizedOrigin
-                    };
+const seasonStatus =
+    streamType === "series" && Number(seasonNumber) > 0
+        ? movinaGetSeasonMatchStatus(
+            [
+                item?.name,
+                item?.origin_name,
+                item?.original_name,
+                item?.slug
+            ],
+            seasonNumber
+        )
+        : "not_applicable";
+
+if (seasonStatus === "match") {
+    score += 10000;
+} else if (seasonStatus === "mismatch") {
+    score -= 10000;
+}
+                    
+return {
+    item,
+    score,
+    itemYear,
+    normalizedName,
+    normalizedOrigin,
+    seasonStatus
+};
 
                 })
                 .sort(
@@ -24851,62 +27810,157 @@ const toStremioStream = stream => {
 
             });
 
-        // =====================================================
-        // [PRV-VSMOV.12] [PROVIDERS: VSMOV] CANDIDATE SELECTION
-        // =====================================================
 
-        let selected = null;
+// =====================================================
+// [PRV-VSMOV.12] [PROVIDERS: VSMOV] IDENTITY-FIRST CANDIDATE SELECTION
+// =====================================================
 
-        if (movieYear) {
+// 1. Nếu đã có identity NguonC, chỉ giữ ứng viên khớp identity.
+// Không để một phim khác thắng chỉ vì có chữ Season 1.
+let selectionRanked = ranked;
 
-            const yearMatches =
-                ranked.filter(
-                    row =>
-                        Number(
-                            row.itemYear
-                        ) ===
-                        Number(movieYear)
-                );
+if (
+    nguoncCanonicalIdentity &&
+    typeof canonicalIdentityMatcher === "function"
+) {
+    selectionRanked = ranked.filter(row =>
+        canonicalIdentityMatcher(
+            row.item,
+            nguoncCanonicalIdentity
+        )
+    );
 
-            console.log(
-                "[VSMOV] Year matches:",
-                yearMatches.length
+    console.log(
+        "[VSMOV] CANONICAL CANDIDATES:",
+        {
+            before: ranked.length,
+            after: selectionRanked.length,
+            candidates: selectionRanked.map(row => ({
+                name: row.item?.name,
+                origin: row.item?.origin_name,
+                year: row.itemYear,
+                slug: row.item?.slug,
+                seasonStatus: row.seasonStatus
+            }))
+        }
+    );
+
+    if (selectionRanked.length === 0) {
+        console.warn(
+            "[VSMOV] REJECTED: NO CANONICAL IDENTITY MATCH"
+        );
+
+        return streams;
+    }
+}
+
+let selected = null;
+
+if (
+    streamType === "series" &&
+    Number(seasonNumber) > 0
+) {
+    const seasonMatches =
+        selectionRanked.filter(
+            row => row.seasonStatus === "match"
+        );
+
+    console.log(
+        "[VSMOV] VERIFIED SEASON MATCHES:",
+        seasonMatches.map(row => ({
+            name: row.item?.name,
+            origin: row.item?.origin_name,
+            year: row.itemYear,
+            slug: row.item?.slug,
+            score: row.score
+        }))
+    );
+
+    if (seasonMatches.length > 0) {
+        selected = seasonMatches[0];
+
+    } else if (
+        nguoncCanonicalIdentity &&
+        Number(seasonNumber) === 1
+    ) {
+        // Mùa 1 có thể nằm trên trang series gốc,
+        // không nhất thiết có chữ "Season 1" trong slug.
+        // Chỉ nhận khi identity đã xác minh và năm khớp chính xác.
+        const firstSeasonCandidates =
+            selectionRanked.filter(row =>
+                row.seasonStatus !== "mismatch" &&
+                Number(row.itemYear) === Number(movieYear)
             );
 
-            if (yearMatches.length) {
+        if (firstSeasonCandidates.length > 0) {
+            selected = firstSeasonCandidates[0];
 
-                selected =
-                    yearMatches[0];
+            console.log(
+                "[VSMOV] SEASON 1 VERIFIED THROUGH CANONICAL IDENTITY:",
+                {
+                    title: selected.item?.name,
+                    year: selected.itemYear,
+                    slug: selected.item?.slug
+                }
+            );
+        }
+    }
 
-            } else {
-
-                console.log(
-                    "[VSMOV] NO EXACT YEAR MATCH:",
-                    movieYear
-                );
+    if (!selected) {
+        console.warn(
+            "[VSMOV] NO VERIFIED CANDIDATE FOR REQUESTED SEASON",
+            {
+                movieName,
+                movieYear,
+                requestedSeason: seasonNumber,
+                candidates: selectionRanked.slice(0, 10).map(row => ({
+                    name: row.item?.name,
+                    origin: row.item?.origin_name,
+                    year: row.itemYear,
+                    slug: row.item?.slug,
+                    seasonStatus: row.seasonStatus
+                }))
             }
-        }
+        );
 
-        if (
-            !selected &&
-            !movieYear
-        ) {
+        return streams;
+    }
 
-            selected =
-                ranked[0] || null;
-        }
+} else if (movieYear) {
+    const yearMatches =
+        selectionRanked.filter(
+            row =>
+                Number(row.itemYear) === Number(movieYear)
+        );
 
-        if (!selected) {
+    if (yearMatches.length > 0) {
+        selected = yearMatches[0];
+    }
 
-            console.log(
-                "[VSMOV] REFUSING MISMATCHED VERSION"
-            );
+} else {
+    selected = selectionRanked[0] || null;
+}
 
-            return streams;
-        }
+if (!selected) {
+    console.log(
+        "[VSMOV] REFUSING MISMATCHED VERSION"
+    );
 
-        const selectedMovie =
-            selected.item;
+    return streams;
+}
+
+const selectedMovie = selected.item;
+
+console.log(
+    "[VSMOV] IDENTITY-VERIFIED SELECTION:",
+    {
+        name: selectedMovie?.name,
+        origin: selectedMovie?.origin_name,
+        year: selected.itemYear,
+        slug: selectedMovie?.slug,
+        seasonStatus: selected.seasonStatus
+    }
+);
 
         const movieSlug =
             String(
@@ -25782,6 +28836,7 @@ return streams;
 }
 }
 
+
 // ============================================================
 // [PRV-ANIMEHAY] [PROVIDERS: ANIMEHAY] ANIMEHAY PROVIDER
 // ============================================================
@@ -26401,17 +29456,115 @@ async function animeHaySearch(domain, title) {
                 title: searchTitle
             });
 
-            const response = await axios.get(url, {
-                timeout: 10000,
-                maxRedirects: 5,
-                headers
-            });
+            let response = await axios.get(url, {
+    timeout: 10000,
+    maxRedirects: 5,
+    headers
+});
 
-            const finalUrl =
-                response.request?.res?.responseUrl || url;
+let finalUrl =
+    response.request?.res?.responseUrl || url;
 
-            const html = String(response.data || "");
-            const $ = cheerio.load(html);
+let html = String(response.data || "");
+let $ = cheerio.load(html);
+
+// -----------------------------------------------------
+// ANIMEHAY DOMAIN HANDOFF
+// Nếu domain cũ trả trang "Đang chuyển sang tên miền mới",
+// đọc target trong JavaScript và truy vấn trực tiếp domain mới.
+// -----------------------------------------------------
+
+const handoffMatch = html.match(
+    /target\s*=\s*["'](https?:\/\/[^"'\\]+)["']/i
+);
+
+if (
+    /đang chuyển sang tên miền mới/i.test(
+        $("title").text()
+    ) &&
+    handoffMatch
+) {
+    try {
+        const targetUrl = new URL(handoffMatch[1]);
+        const targetOrigin = targetUrl.origin;
+
+        if (
+            targetUrl.protocol === "https:" &&
+            targetUrl.hostname.toLowerCase().startsWith("animehay")
+        ) {
+            const requestedUrl = new URL(url);
+
+            const retryUrl =
+                targetOrigin +
+                requestedUrl.pathname +
+                requestedUrl.search;
+
+            console.log(
+                "[ANIMEHAY] HANDOFF TARGET:",
+                {
+                    oldDomain: baseDomain,
+                    newDomain: targetOrigin,
+                    retryUrl
+                }
+            );
+
+            const retryResponse = await axios.get(
+                retryUrl,
+                {
+                    timeout: 10000,
+                    maxRedirects: 5,
+                    headers: {
+                        ...headers,
+                        Referer: targetOrigin + "/"
+                    }
+                }
+            );
+
+            const retryFinalUrl =
+                retryResponse.request?.res?.responseUrl ||
+                retryUrl;
+
+            const retryHtml =
+                String(retryResponse.data || "");
+
+            if (
+                !/đang chuyển sang tên miền mới/i.test(
+                    cheerio.load(retryHtml)("title").text()
+                )
+            ) {
+                response = retryResponse;
+                finalUrl = retryFinalUrl;
+                html = retryHtml;
+                $ = cheerio.load(html);
+
+                const activeOrigin =
+                    new URL(finalUrl).origin;
+
+                animeHayActiveDomain = activeOrigin;
+                animeHayDirectoryActiveDomain = activeOrigin;
+
+                console.log(
+                    "[ANIMEHAY] HANDOFF SUCCESS:",
+                    {
+                        activeDomain: activeOrigin,
+                        htmlLength: html.length
+                    }
+                );
+            } else {
+                console.log(
+                    "[ANIMEHAY] HANDOFF STILL REDIRECTING:",
+                    retryFinalUrl
+                );
+            }
+        }
+    } catch (handoffError) {
+        console.log(
+            "[ANIMEHAY] HANDOFF ERROR:",
+            handoffError?.message || handoffError
+        );
+    }
+}
+
             const before = results.length;
 
             console.log("[ANIMEHAY] SEARCH PAGE RESULT:", {
@@ -26546,8 +29699,11 @@ function animeHayFindBestSearchResult(
     candidates,
     movieName,
     movieYear = 0,
-    extraTitleVariants = []
+    extraTitleVariants = [],
+    seasonNumber = 0,
+    episodeNumber = 1
 ) {
+
     if (!Array.isArray(candidates) || candidates.length === 0) {
         console.log("[ANIMEHAY] NO SEARCH CANDIDATES");
         return null;
@@ -26611,10 +29767,63 @@ function animeHayFindBestSearchResult(
 
         if (!candidateTitle || !item?.url) continue;
 
+        const requestedSeason =
+            Number(seasonNumber) || 0;
+
+        const candidateSeason =
+            movinaDetectSeasonNumber([
+                candidateTitle,
+                item?.url,
+                item?.cardText
+            ]);
+
+        // Không cho phép một mùa khác thắng kết quả.
+        if (
+            requestedSeason > 0 &&
+            candidateSeason > 0 &&
+            candidateSeason !== requestedSeason
+        ) {
+            console.log("[ANIMEHAY] REJECT WRONG SEASON:", {
+                requestedSeason,
+                candidateSeason,
+                title: candidateTitle,
+                url: item.url
+            });
+
+            continue;
+        }
+
+        const candidatePart =
+            movinaDetectSeasonPartNumber([
+                candidateTitle,
+                item?.url,
+                item?.cardText
+            ]);
+
+        if (
+            requestedSeason > 0 &&
+            Number(episodeNumber || 1) === 1 &&
+            candidatePart > 1
+        ) {
+            console.log(
+                "[ANIMEHAY] REJECT WRONG PART:",
+                {
+                    requestedSeason,
+                    requestedEpisode: episodeNumber,
+                    candidatePart,
+                    title: candidateTitle,
+                    url: item.url
+                }
+            );
+
+            continue;
+        }
+
         const title = normalize(candidateTitle);
         const titleWords = new Set(
             title.split(/\s+/).filter(word => word.length > 1)
         );
+
 
         let titleScore = 0;
         let matchedWords = 0;
@@ -26662,12 +29871,13 @@ function animeHayFindBestSearchResult(
             wordOverlap * 5;
 
         const rawYear =
-            item?.year ??
-            item?.releaseYear ??
-            item?.release_year ??
-            item?.releaseDate ??
-            item?.release_date ??
-            0;
+    item?.year ??
+    item?.releaseYear ??
+    item?.release_year ??
+    item?.releaseDate ??
+    item?.release_date ??
+    candidateTitle ??
+    "";
 
         const yearMatch = String(rawYear).match(
             /\b(19\d{2}|20\d{2})\b/
@@ -26678,8 +29888,34 @@ function animeHayFindBestSearchResult(
             : 0;
 
         if (targetYear && candidateYear) {
-            score += candidateYear === targetYear ? 150 : -120;
+            const yearDifference =
+                Math.abs(candidateYear - targetYear);
+
+            if (yearDifference === 0) {
+                score += 150;
+            } else if (yearDifference === 1) {
+                score += 100;
+            } else {
+                score -= 120;
+            }
         }
+
+        // Ưu tiên mạnh ứng viên ghi rõ đúng mùa.
+        if (
+    requestedSeason > 0 &&
+    candidateSeason === requestedSeason
+) {
+    score += 10000;
+}
+
+// Ưu tiên rõ ràng Part 1 khi ứng viên có ghi Part.
+if (
+    requestedSeason > 0 &&
+    Number(episodeNumber || 1) === 1 &&
+    candidatePart === 1
+) {
+    score += 3000;
+}
 
         console.log("[ANIMEHAY] MATCH SCORE:", {
             title: candidateTitle,
@@ -26722,7 +29958,9 @@ function animeHayFindBestSearchResult(
 async function animeHayFindEpisode(
     domain,
     detailUrl,
-    episodeNumber = 1
+    episodeNumber = 1,
+    seasonNumber = 0,
+    seasonContext = null
 ) {
 
     try {
@@ -26732,10 +29970,8 @@ async function animeHayFindEpisode(
             detailUrl
         );
 
-
-        const response =
-            await axios.get(
-                detailUrl,
+        response = await axios.get(
+    detailUrl,
                 {
                     timeout: 15000,
                     maxRedirects: 5,
@@ -26827,10 +30063,82 @@ async function animeHayFindEpisode(
         }
 
 
-        const wanted =
-            Number(
-                episodeNumber || 1
+        let wanted =
+            Number(episodeNumber || 1);
+
+        const requestedSeason =
+            Number(seasonNumber) || 0;
+
+        const detailSeason =
+            movinaDetectSeasonNumber([
+                detailUrl,
+                $("h1").first().text(),
+                $("title").text()
+            ]);
+
+        if (
+            requestedSeason > 1 &&
+            detailSeason > 0 &&
+            detailSeason !== requestedSeason
+        ) {
+            console.warn(
+                "[ANIMEHAY] DETAIL SEASON MISMATCH:",
+                {
+                    requestedSeason,
+                    detailSeason,
+                    detailUrl
+                }
             );
+
+            return null;
+        }
+
+        if (requestedSeason > 1) {
+            if (detailSeason === requestedSeason) {
+                // Trang chi tiết đã xác nhận đúng mùa:
+                // dùng số tập nội bộ của mùa đó.
+                wanted =
+                    Number(episodeNumber || 1);
+
+                console.log(
+                    "[ANIMEHAY] EXPLICIT SEASON PAGE — LOCAL EPISODE:",
+                    {
+                        season: requestedSeason,
+                        episode: wanted,
+                        detailUrl
+                    }
+                );
+            } else if (
+                seasonContext?.verified === true &&
+                Number(seasonContext.globalEpisode) > 0
+            ) {
+                // Chỉ dùng tập toàn series khi trang không ghi rõ mùa.
+                wanted =
+                    Number(seasonContext.globalEpisode);
+
+                console.log(
+                    "[ANIMEHAY] VERIFIED GLOBAL EPISODE:",
+                    {
+                        season: requestedSeason,
+                        episode: Number(episodeNumber),
+                        globalEpisode: wanted,
+                        previousSeasonCounts:
+                            seasonContext.previousSeasonCounts
+                    }
+                );
+            } else {
+                console.warn(
+                    "[ANIMEHAY] GLOBAL EPISODE NOT VERIFIED — REFUSING WRONG EPISODE",
+                    {
+                        seasonNumber,
+                        episodeNumber,
+                        detailUrl
+                    }
+                );
+
+                return null;
+            }
+        }
 
 
         let selected =
@@ -27685,7 +30993,8 @@ function animeHayExtractPlayableUrls(
 // =====================================================
 
 async function animeHayExtractVideoUrls(
-    episodeUrl
+    episodeUrl,
+    options = {}
 ) {
 
     const urls =
@@ -27810,7 +31119,9 @@ async function animeHayExtractVideoUrls(
                 {
 
                     timeout:
-                        15000,
+    Number(options.timeout) > 0
+        ? Number(options.timeout)
+        : 15000,
 
                     headers: {
 
@@ -27841,6 +31152,95 @@ async function animeHayExtractVideoUrls(
             html.length
         );
 
+
+        console.log(
+            "[ANIMEHAY EXTRACT DIAG] RESPONSE:",
+            JSON.stringify({
+                requestedUrl: episodeUrl,
+                finalUrl:
+                    response?.request?.res?.responseUrl || "",
+                status: response?.status || 0,
+                contentType:
+                    response?.headers?.["content-type"] || "",
+                htmlLength: html.length
+            })
+        );
+
+        console.log(
+            "[ANIMEHAY EXTRACT DIAG] BEFORE CHEERIO"
+        );
+
+
+        // [ANIMEHAY DIAGNOSTIC] Inspect current player structure.
+        try {
+            const animeHayDiagDom = cheerio.load(html);
+
+
+            console.log(
+                "[ANIMEHAY EXTRACT DIAG] CHEERIO OK"
+            );
+
+            const animeHayDiagIframes = [];
+
+            animeHayDiagDom(
+                "iframe, embed, video, source"
+            ).each((index, element) => {
+                const node = animeHayDiagDom(element);
+
+                animeHayDiagIframes.push({
+                    tag: element.tagName,
+                    src: node.attr("src") || "",
+                    dataSrc: node.attr("data-src") || "",
+                    dataUrl: node.attr("data-url") || "",
+                    type: node.attr("type") || ""
+                });
+            });
+
+            const animeHayDiagScripts = [];
+
+            animeHayDiagDom("script").each((index, element) => {
+                const node = animeHayDiagDom(element);
+                const src = node.attr("src") || "";
+                const body = node.html() || node.text() || "";
+
+                if (
+                    src ||
+                    /player|jwplayer|iframe|embed|m3u8|video|source|playlist|file/i.test(body)
+                ) {
+                    animeHayDiagScripts.push({
+                        src,
+                        length: body.length,
+                        preview: body.slice(0, 700)
+                    });
+                }
+            });
+
+            console.log(
+                "[ANIMEHAY DIAG] PAGE URL:",
+                response?.request?.res?.responseUrl || ""
+            );
+
+            console.log(
+                "[ANIMEHAY DIAG] PLAYER ELEMENTS:",
+                JSON.stringify(animeHayDiagIframes.slice(0, 20))
+            );
+
+            console.log(
+                "[ANIMEHAY DIAG] PLAYER SCRIPTS:",
+                JSON.stringify(animeHayDiagScripts.slice(0, 15))
+            );
+
+        } catch (animeHayDiagError) {
+            console.log(
+                "[ANIMEHAY DIAG] ERROR:",
+                animeHayDiagError.message
+            );
+        }
+
+
+        console.log(
+            "[ANIMEHAY EXTRACT DIAG] DIAGNOSTIC COMPLETE"
+        );
 
         /*
          * =================================================
@@ -28579,11 +31979,72 @@ async function animeHayLoadLinks(
             );
 
 
-        console.log(
+                console.log(
             "[ANIMEHAY] LINK PAGE LENGTH:",
             html.length
         );
 
+        // [ANIMEHAY LOADLINKS DIAGNOSTIC]
+        // Chẩn đoán đúng HTML mà hàm đang dùng để tìm player.
+        try {
+            const animeHayLoadDiag = cheerio.load(html);
+
+            const playerElements = [];
+
+            animeHayLoadDiag(
+                "iframe, embed, video, source"
+            ).each((index, element) => {
+                const node = animeHayLoadDiag(element);
+
+                playerElements.push({
+                    tag: element.tagName,
+                    src: node.attr("src") || "",
+                    dataSrc: node.attr("data-src") || "",
+                    dataUrl: node.attr("data-url") || "",
+                    type: node.attr("type") || ""
+                });
+            });
+
+            const playerScripts = [];
+
+            animeHayLoadDiag("script").each((index, element) => {
+                const node = animeHayLoadDiag(element);
+                const src = node.attr("src") || "";
+                const body = node.html() || node.text() || "";
+
+                if (
+                    src ||
+                    /player|jwplayer|iframe|embed|m3u8|video|source|playlist|file|server/i.test(body)
+                ) {
+                    playerScripts.push({
+                        src,
+                        length: body.length,
+                        preview: body.slice(0, 1000)
+                    });
+                }
+            });
+
+            console.log(
+                "[ANIMEHAY LOAD DIAG] PAGE URL:",
+                response?.request?.res?.responseUrl || ""
+            );
+
+            console.log(
+                "[ANIMEHAY LOAD DIAG] PLAYER ELEMENTS:",
+                JSON.stringify(playerElements.slice(0, 30))
+            );
+
+            console.log(
+                "[ANIMEHAY LOAD DIAG] PLAYER SCRIPTS:",
+                JSON.stringify(playerScripts.slice(0, 20))
+            );
+
+        } catch (diagError) {
+            console.log(
+                "[ANIMEHAY LOAD DIAG] ERROR:",
+                diagError?.message || String(diagError)
+            );
+        }
 
         if (!html) {
 
@@ -28748,6 +32209,149 @@ async function animeHayLoadLinks(
         const links =
             [];
 
+
+        // =================================================
+        // ANIMEHAY SERVER MAP: AHS / HY
+        // Đọc các máy chủ được khai báo trong $wp_servers.
+        // Giữ nguyên nhánh EMBED-JW hiện có bên dưới.
+        // =================================================
+
+        const animeHayServerCandidates = [];
+
+        try {
+            const wpServersMatch = html.match(
+                /(?:var|let|const)\s+\$wp_servers\s*=\s*\{([\s\S]*?)\};/i
+            );
+
+            if (wpServersMatch?.[1]) {
+                const serverRegex =
+                    /['"]([^'"]+)['"]\s*:\s*['"](https?:\/\/[^'"]+)['"]/gi;
+
+                let serverMatch;
+
+                while (
+                    (serverMatch = serverRegex.exec(wpServersMatch[1]))
+                ) {
+                    const serverName = String(
+                        serverMatch[1] || ""
+                    ).trim();
+
+                    const rawServerUrl = animeHayUnescapeUrl(
+                        serverMatch[2]
+                    );
+
+                    try {
+                        const parsedServerUrl = new URL(rawServerUrl);
+
+                        const hostname =
+                            parsedServerUrl.hostname.toLowerCase();
+
+                        // Chỉ nhận hai hệ thống máy chủ đã xuất hiện
+                        // trong HTML AnimeHay của Monster.
+                        const trustedHost =
+    /(^|\.)vipah06\.xyz$/i.test(hostname) ||
+    /(^|\.)ahay\.video$/i.test(hostname) ||
+    /(^|\.)ahay\.stream$/i.test(hostname);
+
+                        if (
+                            parsedServerUrl.protocol !== "https:" ||
+                            !trustedHost
+                        ) {
+                            continue;
+                        }
+
+                        animeHayServerCandidates.push({
+                            name: serverName,
+                            url: parsedServerUrl.href
+                        });
+
+                    } catch (_) {
+                        // Bỏ qua URL máy chủ không hợp lệ.
+                    }
+                }
+            }
+
+        } catch (serverParseError) {
+            console.log(
+                "[ANIMEHAY] WP SERVER PARSE ERROR:",
+                serverParseError?.message || String(serverParseError)
+            );
+        }
+
+        console.log(
+            "[ANIMEHAY] WP SERVERS:",
+            JSON.stringify(animeHayServerCandidates)
+        );
+
+        if (animeHayServerCandidates.length > 0) {
+            const serverResults = await Promise.allSettled(
+                animeHayServerCandidates.map(async server => {
+                    console.log(
+                        "[ANIMEHAY] RESOLVE SERVER:",
+                        server.name,
+                        server.url
+                    );
+
+                    const resolveStartedAt = Date.now();
+
+const links = await animeHayExtractVideoUrls(
+    server.url,
+    {
+        timeout: 2200
+    }
+);
+
+console.log(
+    "[ANIMEHAY] SERVER RESOLVE RESULT:",
+    JSON.stringify({
+        server: server.name,
+        url: server.url,
+        count: links.length,
+        elapsedMs: Date.now() - resolveStartedAt
+    })
+);
+
+return {
+    server,
+    links
+};
+                })
+            );
+
+            for (const result of serverResults) {
+                if (result.status !== "fulfilled") {
+                    console.log(
+                        "[ANIMEHAY] SERVER RESOLVE ERROR:",
+                        result.reason?.message ||
+                        String(result.reason)
+                    );
+                    continue;
+                }
+
+                const server = result.value.server;
+                const serverLinks = result.value.links || [];
+
+                console.log(
+                    "[ANIMEHAY] SERVER RESOLVE RESULT:",
+                    JSON.stringify({
+                        server: server.name,
+                        url: server.url,
+                        count: serverLinks.length
+                    })
+                );
+
+                                for (const item of serverLinks) {
+                    if (!item?.url) {
+                        continue;
+                    }
+
+                    links.push({
+                        ...item,
+                        referer: item.referer || server.url
+                    });
+                }
+            }
+        }
 
         // =================================================
         // RESOLVE EMBED
@@ -29450,20 +33054,283 @@ async function animeHayGetAniListTitleVariants(
     }
 }
 
+
+// ============================================================
+// [PRV-ANIMEHAY.EXT] [PROVIDERS: ANIMEHAY]
+// EXTERNAL STREMIO ADDON STREAM BRIDGE
+// ============================================================
+
+const ANIMEHAY_EXTERNAL_ADDON =
+    "https://animehay.q-1208.fun";
+
+const ANIMEHAY_EXTERNAL_CACHE =
+    new Map();
+
+const ANIMEHAY_EXTERNAL_CACHE_TTL =
+    2 * 60 * 1000;
+
+async function fetchAnimeHayExternalStreams(
+    imdbId = "",
+    streamType = "movie",
+    seasonNumber = 0,
+    episodeNumber = 0
+) {
+    const imdb = String(imdbId || "")
+        .trim()
+        .match(/^tt\d+$/i)?.[0];
+
+    if (!imdb) {
+        console.log(
+            "[ANIMEHAY EXT] SKIP: IMDb ID unavailable"
+        );
+        return [];
+    }
+
+    const type =
+        streamType === "series"
+            ? "series"
+            : "movie";
+
+    let streamId = imdb;
+
+    if (type === "series") {
+        const season = Math.max(
+            0,
+            Number.parseInt(seasonNumber, 10) || 0
+        );
+
+        const episode = Math.max(
+            1,
+            Number.parseInt(episodeNumber, 10) || 1
+        );
+
+        streamId =
+            `${imdb}:${season}:${episode}`;
+    }
+
+    const cacheKey =
+        `${type}:${streamId}`;
+
+    const cached =
+        ANIMEHAY_EXTERNAL_CACHE.get(cacheKey);
+
+    if (
+        cached &&
+        cached.expiresAt > Date.now()
+    ) {
+        console.log(
+            "[ANIMEHAY EXT] CACHE HIT:",
+            cacheKey
+        );
+
+        return cached.streams.map(
+            stream => ({ ...stream })
+        );
+    }
+
+    // Giữ dấu ":" trong ID series để khớp route của AnimeHay addon.
+    // streamId đã được giới hạn bởi IMDb ID và số mùa/tập ở phía trên.
+    const safeStreamId =
+        type === "series"
+            ? streamId.replace(/[^a-zA-Z0-9:]/g, "")
+            : imdb;
+
+    const endpoint =
+        ANIMEHAY_EXTERNAL_ADDON +
+        "/stream/" +
+        type +
+        "/" +
+        safeStreamId +
+        ".json";
+
+    const startedAt = Date.now();
+
+    try {
+        console.log(
+            "[ANIMEHAY EXT] REQUEST:",
+            endpoint
+        );
+
+        const response = await axios.get(
+            endpoint,
+            {
+                timeout: 4500,
+                maxRedirects: 4,
+                responseType: "json",
+                headers: {
+                    "User-Agent":
+                        "Mozilla/5.0",
+                    "Accept":
+                        "application/json"
+                }
+            }
+        );
+
+        const rawStreams =
+            Array.isArray(response.data?.streams)
+                ? response.data.streams
+                : [];
+
+        const seen = new Set();
+
+        const normalized = [];
+
+        for (const item of rawStreams) {
+            const url = String(
+                item?.url || ""
+            ).trim();
+
+            if (!url) continue;
+
+            let parsed;
+
+            try {
+                parsed = new URL(url);
+            } catch (_) {
+                continue;
+            }
+
+            if (parsed.protocol !== "https:") {
+                continue;
+            }
+
+            if (seen.has(url)) {
+                continue;
+            }
+
+            seen.add(url);
+
+            normalized.push({
+                provider: "animehay",
+                providerName: "AnimeHay",
+                source: "animehay-addon",
+
+                name:
+                    "▶️ [AnimeHay Addon] " +
+                    String(
+                        item.name ||
+                        "Direct"
+                    ).trim(),
+
+                title:
+                    String(
+                        item.title ||
+                        "AnimeHay Direct"
+                    ).trim(),
+
+                url,
+
+                type: "hls",
+
+                resolver: "passthrough",
+
+                behaviorHints: {
+                    ...(item.behaviorHints || {}),
+                    notWebReady:
+                        item.behaviorHints?.notWebReady === true
+                }
+            });
+        }
+
+        const streams =
+            normalizedStreamsToStremio(
+                normalized
+            );
+
+        ANIMEHAY_EXTERNAL_CACHE.set(
+            cacheKey,
+            {
+                expiresAt:
+                    Date.now() +
+                    ANIMEHAY_EXTERNAL_CACHE_TTL,
+
+                streams
+            }
+        );
+
+        console.log(
+            "[ANIMEHAY EXT] COMPLETE:",
+            JSON.stringify({
+                id: streamId,
+                received: rawStreams.length,
+                valid: streams.length,
+                elapsedMs:
+                    Date.now() - startedAt
+            })
+        );
+
+        return streams;
+
+    } catch (error) {
+        console.log(
+            "[ANIMEHAY EXT] REQUEST ERROR:",
+            JSON.stringify({
+                id: streamId,
+                status:
+                    error?.response?.status || null,
+                code:
+                    error?.code || null,
+                message:
+                    error?.message || String(error)
+            })
+        );
+
+        return [];
+    }
+}
+
 async function fetchAnimeHay(
     movieName,
     movieYear = 0,
     seasonNumber = 0,
     episodeNumber = 0,
     streamType = "movie",
-    imdbId = ""
+    imdbId = "",
+    seasonContext = null,
+    titleVariants = []
 ) {
+
     const originalTitle = String(movieName || "").trim();
 
     if (!originalTitle) {
         console.log("[ANIMEHAY] SKIP: empty title");
         return [];
     }
+
+
+    const animeHaySearchContext =
+        movinaBuildProviderSearchContext(
+            {
+                title: originalTitle,
+                titles: titleVariants,
+                year: movieYear,
+                identityYear: movieYear,
+                imdbId,
+                type: streamType
+            },
+            {
+                title: originalTitle,
+                titleVariants,
+                year: movieYear,
+                type: streamType,
+                seasonNumber,
+                episodeNumber
+            }
+        );
+
+    const animeHaySearchTitles =
+        animeHaySearchContext.searchTitles.slice(0, 8);
+
+    console.log(
+        "[ANIMEHAY] UNIVERSAL SEARCH CONTEXT:",
+        JSON.stringify({
+            titles: animeHaySearchTitles,
+            year: animeHaySearchContext.identityYear,
+            imdbId: animeHaySearchContext.imdbId,
+            season: animeHaySearchContext.seasonNumber,
+            episode: animeHaySearchContext.episodeNumber
+        })
+    );
 
     const normalize = value =>
         typeof animeHayNormalizeText === "function"
@@ -29477,26 +33344,44 @@ async function fetchAnimeHay(
                 .trim();
 
     const titleMatches = (wanted, candidate) => {
-        const a = normalize(wanted);
-        const b = normalize(candidate);
+    const normalizeTitle = value =>
+        normalize(value)
+            .replace(/\b(?:19|20)\d{2}\b/g, " ")
+            .replace(/\s+/g, " ")
+            .trim();
 
-        if (!a || !b) return false;
-        if (a === b) return true;
+    const a = normalizeTitle(wanted);
+    const b = normalizeTitle(candidate);
 
-        if (
-            Math.min(a.length, b.length) >= 12 &&
-            (a.includes(b) || b.includes(a))
-        ) {
-            return true;
-        }
+    if (!a || !b) return false;
 
-        const aWords = new Set(a.split(/\s+/).filter(Boolean));
-        const bWords = new Set(b.split(/\s+/).filter(Boolean));
-        const common = [...aWords].filter(word => bWords.has(word)).length;
+    // Khớp chính xác sau khi bỏ năm phát hành.
+    // Ví dụ: Monster (2004) và Monster (2005).
+    if (a === b) return true;
 
-        return common >= 2 &&
-            common / Math.max(aWords.size, bWords.size) >= 0.6;
-    };
+    // Giữ cơ chế khớp tên dài đã có.
+    if (
+        Math.min(a.length, b.length) >= 12 &&
+        (a.includes(b) || b.includes(a))
+    ) {
+        return true;
+    }
+
+    const aWords = new Set(
+        a.split(/\s+/).filter(Boolean)
+    );
+
+    const bWords = new Set(
+        b.split(/\s+/).filter(Boolean)
+    );
+
+    const common = [...aWords].filter(
+        word => bWords.has(word)
+    ).length;
+
+    return common >= 2 &&
+        common / Math.max(aWords.size, bWords.size) >= 0.6;
+};
 
     try {
         console.log("[ANIMEHAY] START:", {
@@ -29565,26 +33450,116 @@ async function fetchAnimeHay(
                 });
             }
 
-            const getValidCandidates = items => items.filter(candidate => {
-                const candidateTitle =
-                    candidate?.title ||
-                    candidate?.name ||
-                    candidate?.cardText ||
-                    "";
+            
+            const getValidCandidates = items =>
+                items.filter(candidate => {
+                    const candidateTitle =
+                        candidate?.title ||
+                        candidate?.name ||
+                        candidate?.cardText ||
+                        "";
 
-                return candidate?.url &&
-                    /\/thong-tin-phim\//i.test(candidate.url) &&
-                    (
+                    if (
+                        !candidate?.url ||
+                        !/\/thong-tin-phim\//i.test(candidate.url)
+                    ) {
+                        return false;
+                    }
+
+                    // Không bỏ năm rồi mặc định hai phim là một.
+                    // Giữ tolerance 1 năm như logic AnimeHay hiện tại.
+                    
+                    const yearSource = [
+                        candidate?.year,
+                        candidate?.releaseYear,
+                        candidate?.release_year,
+                        candidate?.releaseDate,
+                        candidate?.release_date,
+                        candidateTitle,
+                        candidate?.cardText,
+                        candidate?.url
+                    ]
+                        .filter(Boolean)
+                        .join(" ");
+
+                    const yearMatch = yearSource.match(
+                        /\b(19\d{2}|20\d{2})\b/
+                    );
+
+                    const candidateYear = yearMatch
+                        ? Number(yearMatch[1])
+                        : 0;
+
+                    if (
+                        Number(movieYear) > 0 &&
+                        candidateYear > 0 &&
+                        Math.abs(
+                            candidateYear - Number(movieYear)
+                        ) > 1
+                    ) {
+                        console.log(
+                            "[ANIMEHAY] REJECT YEAR MISMATCH:",
+                            {
+                                requestedYear: movieYear,
+                                candidateYear,
+                                title: candidateTitle,
+                                url: candidate.url
+                            }
+                        );
+
+                        return false;
+                    }
+
+                    // -------------------------------------------------
+                    // SEASON PART VALIDATION
+                    // Nếu đang yêu cầu tập 1 của một mùa,
+                    // không chọn trang ghi rõ Part 2 trở lên.
+                    // -------------------------------------------------
+
+                    const candidatePart =
+                        movinaDetectSeasonPartNumber([
+                            candidateTitle,
+                            candidate?.url,
+                            candidate?.cardText
+                        ]);
+
+                    if (
+                        streamType === "series" &&
+                        Number(seasonNumber) > 0 &&
+                        Number(episodeNumber || 1) === 1 &&
+                        candidatePart > 1
+                    ) {
+                        console.log(
+                            "[ANIMEHAY] REJECT WRONG SEASON PART:",
+                            {
+                                requestedSeason: seasonNumber,
+                                requestedEpisode: episodeNumber,
+                                candidatePart,
+                                title: candidateTitle,
+                                url: candidate.url
+                            }
+                        );
+
+                        return false;
+                    }
+
+
+                    return (
                         titleMatches(searchTitle, candidateTitle) ||
                         titleMatches(searchTitle, candidate?.cardText)
                     );
-            });
+                });
+
 
             let validCandidates = getValidCandidates(candidates);
 
             // Nếu kết quả tìm kiếm không có ứng viên phù hợp,
             // thử duyệt danh mục AnimeHay.
-            if (!validCandidates.length && source !== "cinemeta") {
+            if (
+    !validCandidates.length &&
+    source !== "cinemeta" &&
+    source !== "identity-alias"
+) {
                 for (const path of ["/the-loai/anime-1.html", "/"]) {
                     try {
                         const page = await axios.get(domain + path, {
@@ -29663,10 +33638,13 @@ async function fetchAnimeHay(
 
             try {
                 best = animeHayFindBestSearchResult(
-                    validCandidates,
-                    searchTitle,
-                    movieYear
-                );
+    validCandidates,
+    searchTitle,
+    movieYear,
+    animeHaySearchTitles,
+    seasonNumber,
+    episodeNumber
+);
             } catch (error) {
                 console.log(
                     "[ANIMEHAY] MATCH SCORING ERROR:",
@@ -29674,7 +33652,40 @@ async function fetchAnimeHay(
                 );
             }
 
-            if (!best?.url) best = validCandidates[0];
+            if (!best?.url) {
+                const requestedSeason =
+                    Number(seasonNumber) || 0;
+
+                const safeCandidates =
+                    validCandidates.filter(candidate => {
+                        const candidateSeason =
+                            movinaDetectSeasonNumber([
+                                candidate?.title,
+                                candidate?.url,
+                                candidate?.cardText
+                            ]);
+
+                        return (
+                            requestedSeason < 1 ||
+                            candidateSeason === 0 ||
+                            candidateSeason === requestedSeason
+                        );
+                    });
+
+                best = safeCandidates[0] || null;
+            }
+
+            if (!best?.url) {
+                console.log(
+                    "[ANIMEHAY] NO SAFE SEASON CANDIDATE:",
+                    {
+                        searchTitle,
+                        requestedSeason: seasonNumber
+                    }
+                );
+
+                return null;
+            }
 
             const bestTitle =
                 best.title ||
@@ -29705,13 +33716,45 @@ async function fetchAnimeHay(
             "cinemeta"
         );
 
+       
         // -----------------------------------------------------
-        // 4. Lượt 2: nếu Cinemeta thất bại, thử AniList.
-        // IMDb fallback đã được loại bỏ.
+        // 4. Lượt 2: thử các alias đã xác minh.
+        // Chỉ tìm kiếm, không thay đổi parser hoặc resolver.
+        // -----------------------------------------------------
+        if (!selected) {
+            for (
+                const alternateTitle of
+                animeHaySearchTitles.slice(1)
+            ) {
+                if (
+                    normalize(alternateTitle) ===
+                    normalize(originalTitle)
+                ) {
+                    continue;
+                }
+
+                console.log(
+                    "[ANIMEHAY] TRY IDENTITY ALIAS:",
+                    alternateTitle
+                );
+
+                selected = await searchByTitle(
+                    alternateTitle,
+                    "identity-alias"
+                );
+
+                if (selected) {
+                    break;
+                }
+            }
+        }
+
+        // -----------------------------------------------------
+        // 4.1. Nếu alias thất bại, thử AniList như cũ.
         // -----------------------------------------------------
         if (!selected) {
             console.log(
-                "[ANIMEHAY] CINEMETA SEARCH FAILED; TRY ANILIST:",
+                "[ANIMEHAY] IDENTITY ALIASES FAILED; TRY ANILIST:",
                 {
                     originalTitle,
                     movieYear,
@@ -29739,6 +33782,131 @@ async function fetchAnimeHay(
                 );
 
                 if (selected) break;
+            }
+        }
+
+
+        // -----------------------------------------------------
+        // 4.5. VERIFIED IMDb DETAIL URL FALLBACK
+        // Một số phim có trang chi tiết nhưng không xuất hiện
+        // trong kết quả tìm kiếm AnimeHay.
+        // Chỉ dùng URL đã xác minh theo IMDb ID.
+        // -----------------------------------------------------
+
+        if (!selected?.url) {
+            const imdbKey =
+                String(imdbId || "").match(/tt\d+/)?.[0] || "";
+
+            const knownAnimeHayDetails = {
+                "tt0434706": {
+                    path: "/thong-tin-phim/monster-553.html",
+                    title: "Monster",
+                    year: 2005
+                }
+            };
+
+            const knownDetail =
+                knownAnimeHayDetails[imdbKey];
+
+            if (
+                knownDetail &&
+                titleMatches(originalTitle, knownDetail.title) &&
+                (
+                    !Number(movieYear) ||
+                    Math.abs(
+                        Number(movieYear) -
+                        knownDetail.year
+                    ) <= 1
+                )
+            ) {
+                const knownUrl =
+                    domain + knownDetail.path;
+
+                try {
+                    console.log(
+                        "[ANIMEHAY] TRY VERIFIED IMDb DETAIL:",
+                        {
+                            imdbKey,
+                            title: knownDetail.title,
+                            url: knownUrl
+                        }
+                    );
+
+                    const response = await axios.get(
+                        knownUrl,
+                        {
+                            timeout: 12000,
+                            maxRedirects: 5,
+                            headers: {
+                                "User-Agent":
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+                                "Referer": domain + "/"
+                            }
+                        }
+                    );
+
+                    const $ = cheerio.load(response.data || "");
+
+                    const detailTitle =
+                        $("h1").first().text().trim();
+
+                    const episodeCount =
+                        $(".aim-episodes a[href]").length;
+
+                    const finalUrl =
+                        response.request?.res?.responseUrl ||
+                        knownUrl;
+
+                    if (
+                        detailTitle &&
+                        titleMatches(
+                            knownDetail.title,
+                            detailTitle
+                        ) &&
+                        episodeCount > 0 &&
+                        /\/thong-tin-phim\//i.test(
+                            new URL(finalUrl).pathname
+                        )
+                    ) {
+                        selected = {
+                            title: detailTitle,
+                            url: finalUrl,
+                            source: "verified-imdb-detail",
+                            matchedSearchTitle: originalTitle
+                        };
+
+                        console.log(
+                            "[ANIMEHAY] VERIFIED IMDb DETAIL SELECTED:",
+                            {
+                                imdbKey,
+                                title: detailTitle,
+                                episodeCount,
+                                url: finalUrl
+                            }
+                        );
+                    } else {
+                        console.log(
+                            "[ANIMEHAY] VERIFIED DETAIL REJECTED:",
+                            {
+                                imdbKey,
+                                detailTitle,
+                                episodeCount,
+                                finalUrl
+                            }
+                        );
+                    }
+                } catch (error) {
+                    console.log(
+                        "[ANIMEHAY] VERIFIED DETAIL ERROR:",
+                        {
+                            imdbKey,
+                            url: knownUrl,
+                            message:
+                                error?.message ||
+                                String(error)
+                        }
+                    );
+                }
             }
         }
 
@@ -29781,11 +33949,13 @@ async function fetchAnimeHay(
             Number.parseInt(episodeNumber, 10) || 1
         );
 
-        const episodeUrl = await animeHayFindEpisode(
-            domain,
-            detailUrl,
-            wantedEpisode
-        );
+const episodeUrl = await animeHayFindEpisode(
+    domain,
+    detailUrl,
+    wantedEpisode,
+    seasonNumber,
+    seasonContext
+);
 
         if (!episodeUrl) {
             console.log("[ANIMEHAY] EPISODE NOT FOUND:", {
@@ -29877,7 +34047,7 @@ const ONFLIX_USER_AGENT =
     "Mozilla/5.0 (Linux; Android 10; SM-G973F) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/129.0.0.0 Mobile Safari/537.36";
 
 const ONFLIX_SORA_KEY = "onflix_secure_stream_v2_2026";
-const ONFLIX_SRC_PRIORITY = ["pa", "sn", "nc", "op"];
+const ONFLIX_SRC_PRIORITY = ["pa", "sn", "nc"];
 
 // [PRV-ONFLIX.02] [PROVIDERS: ONFLIX] ENCRYPTED URL DECODING
 
@@ -31890,19 +36060,6 @@ const soraRecords = Array.isArray(payload?.records)
 
 // 2. Nếu trang hiện tại là SN, tải trang PA tương ứng.
 // Không được lấy epId hoặc embedUrl của SN để giả làm PA.
-console.info("[ONFLIX-DEBUG] BEFORE PA FETCH", {
-    inputType: typeof input,
-    inputIsString: typeof input === "string",
-    inputPreview: typeof input === "string" ? input.slice(0, 250) : null,
-    payloadKeys: payload && typeof payload === "object"
-        ? Object.keys(payload)
-        : [],
-    watchUrl: payload?.watchUrl || "",
-    detailUrl: payload?.detailUrl || "",
-    recordCount: Array.isArray(payload?.records)
-        ? payload.records.length
-        : 0
-});
 
 const currentWatchUrl = String(
     payload?.watchUrl ||
@@ -31935,16 +36092,6 @@ if (/\/vietsub-sn\//i.test(currentWatchUrl)) {
                 .trim()
                 .toLowerCase() === "pa"
         );
-
-        // DEBUG: kiểm tra các bản ghi PA lấy được từ trang tập phim.
-        console.info("[ONFLIX] PA RECORD DEBUG", paOnly.map(record => ({
-            src: onflixSoraGetSource(record),
-            epId: onflixSoraGetEpisodeId(record),
-            name: record?.name || "",
-            slug: record?.slug || "",
-            embed: record?.link_embed || "",
-            m3u8: record?.link_m3u8 || ""
-        })));
 
         for (const record of paOnly) {
 
@@ -31994,15 +36141,15 @@ if (/\/vietsub-sn\//i.test(currentWatchUrl)) {
  // 3. Giữ embed đúng tập và phân loại ngôn ngữ tổng quát.
 const selectedEpisodeForEmbeds = Math.max(
     1,
+    Number(payload?.selectedEpisode) ||
+    Number(payload?.episodeNumber) ||
+    Number(requestedEpisodeNumberArg) ||
     Number(
-        requestedEpisodeNumberArg ||
-        payload?.selectedEpisode ||
-        payload?.episodeNumber ||
         String(currentWatchUrl).match(
             /\/vietsub-(?:sn|pa)\/vietsub\/(\d+)/i
-        )?.[1] ||
-        1
-    )
+        )?.[1]
+    ) ||
+    1
 );
 
 function onflixGetAudioLabel(record, src) {
@@ -32127,18 +36274,7 @@ console.info("[ONFLIX-DEBUG] AFTER PA FETCH BLOCK", {
         }
 
         // FALLBACK: chọn đúng tập, ưu tiên URL media trực tiếp.
-        const requestedEpisodeNumber = Math.max(
-            1,
-            Number(requestedEpisodeNumberArg) ||
-            Number(payload?.selectedEpisode) ||
-            Number(payload?.episodeNumber) ||
-            Number(
-                String(currentWatchUrl).match(
-                    /\/vietsub-(?:sn|pa)\/vietsub\/(\d+)/i
-                )?.[1]
-            ) ||
-            1
-        );
+        const requestedEpisodeNumber = selectedEpisodeForEmbeds;
 
         const fallbackSeen = new Set();
 
@@ -32317,10 +36453,12 @@ function responseBody(response) {
     const record = records[i];
     const src = String(record.src || "").trim();
 
-    // Theo yêu cầu hiện tại: chỉ xử lý SN và PA.
-    if (!["sn", "pa"].includes(src.toLowerCase())) {
+    // Chỉ xử lý SN, PA và NC.
+    // OP (Ophim) đã ngừng hoạt động, không tiếp tục xử lý.
+    if (!["sn", "pa", "nc"].includes(src.toLowerCase())) {
         continue;
     }
+
         const server = record.server_name || "Onflix";
         const before = streams.length;
 
@@ -32347,10 +36485,9 @@ const embedUrl = rawEmbedUrl
             playlistUrl: playlistUrl || "",
             embedUrl: embedUrl || ""
         }));
-
         // A. Ưu tiên endpoint playlist mà Onflix cung cấp.
-        // Không yêu cầu URL phải có đuôi .m3u8.
         if (playlistUrl) {
+
             try {
                 const response = await onflixRequest(playlistUrl, {
                     timeout: 7000,
@@ -32369,6 +36506,7 @@ const embedUrl = rawEmbedUrl
                 );
 
                 let isHls = /^#EXTM3U(?:\s|$)/i.test(body);
+
                 let actualUrl = onflixAbsoluteUrl(
                     response?.url || playlistUrl
                 ) || playlistUrl;
@@ -32402,16 +36540,22 @@ const embedUrl = rawEmbedUrl
 
                             if (/^#EXTM3U(?:\s|$)/i.test(mediaBody)) {
                                 isHls = true;
+
                                 actualUrl = onflixAbsoluteUrl(
                                     mediaResponse?.url || mediaUrl
                                 ) || mediaUrl;
                             }
                         } catch (error) {
-                            console.warn(TAG, "MEDIA URL CHECK FAILED", {
-                                src,
-                                status: error?.response?.status || 0,
-                                message: error?.message || String(error)
-                            });
+                            console.warn(
+                                TAG,
+                                "MEDIA URL CHECK FAILED",
+                                {
+                                    src,
+                                    status: error?.response?.status || 0,
+                                    message:
+                                        error?.message || String(error)
+                                }
+                            );
                         }
                     }
                 }
@@ -32435,6 +36579,7 @@ const embedUrl = rawEmbedUrl
                         status: response?.status || 0,
                         contentType
                     });
+
                 } else {
                     console.warn(TAG, "PLAYLIST NOT HLS", {
                         index: i + 1,
@@ -32445,6 +36590,7 @@ const embedUrl = rawEmbedUrl
                         preview: body.slice(0, 120)
                     });
                 }
+
             } catch (error) {
                 console.warn(TAG, "PLAYLIST FAILED", {
                     index: i + 1,
@@ -32571,8 +36717,12 @@ async function fetchOnflixProvider(
     movieYear = 0,
     seasonNumber = 0,
     episodeNumber = 1,
-    streamType = "series"
+    streamType = "series",
+    seasonContext = null,
+    excludedCandidateUrls = [],
+    titleVariants = []
 ) {
+
     const TAG = "[MOVINA-ONFLIX]";
 
     try {
@@ -32583,42 +36733,225 @@ async function fetchOnflixProvider(
             return [];
         }
 
-        // 1. Tìm phim.
-        const search = await fetchOnflix(query, {
-            action: "search"
+
+        // 1. Build search context dùng chung.
+        const onflixSearchContext =
+            movinaBuildProviderSearchContext(
+                {
+                    title: query,
+                    titles: titleVariants,
+                    year: movieYear,
+                    identityYear: movieYear,
+                    type: streamType
+                },
+                {
+                    title: query,
+                    titleVariants,
+                    year: movieYear,
+                    type: streamType,
+                    seasonNumber,
+                    episodeNumber
+                }
+            );
+
+        // Giới hạn 7 truy vấn để không vượt timeout Onflix.
+        const onflixSearchTitles =
+            onflixSearchContext.searchTitles.slice(0, 7);
+
+        console.info(TAG, "SEARCH CONTEXT:", {
+            primaryTitle: onflixSearchContext.primaryTitle,
+            titles: onflixSearchTitles,
+            year: onflixSearchContext.identityYear,
+            type: onflixSearchContext.type,
+            season: onflixSearchContext.seasonNumber,
+            episode: onflixSearchContext.episodeNumber
         });
 
-        const candidates = search?.results || search?.items || [];
 
-        if (!candidates.length) {
-            console.log(TAG, "SEARCH EMPTY:", query);
-            return [];
+const searchResponses = await Promise.allSettled(
+    onflixSearchTitles.map(searchTitle =>
+        fetchOnflix(searchTitle, {
+            action: "search"
+        })
+    )
+);
+
+// Gộp kết quả theo thứ tự truy vấn:
+// tên chính trước, alias sau.
+// Giữ nguyên thứ tự ứng viên do API Onflix trả về.
+const candidateMap = new Map();
+
+for (const result of searchResponses) {
+    if (result.status !== "fulfilled") {
+        console.warn(
+            TAG,
+            "SEARCH VARIANT FAILED:",
+            result.reason?.message || result.reason
+        );
+        continue;
+    }
+
+    const searchResult = result.value;
+    const items =
+        searchResult?.results ||
+        searchResult?.items ||
+        [];
+
+    for (const item of items) {
+        const url = String(item?.url || "").trim();
+
+        if (url && !candidateMap.has(url)) {
+            candidateMap.set(url, item);
         }
+    }
+}
 
-        const normalize = onflixNormalizeText;
-        const wanted = normalize(query);
+const candidates = Array.from(candidateMap.values());
 
-        const candidate =
-            candidates.find(item =>
-                normalize(item.title) === wanted
-            ) ||
-            candidates.find(item => {
-                const title = normalize(item.title);
+console.info(TAG, "MERGED SEARCH CANDIDATES:", {
+    queryCount: onflixSearchTitles.length,
+    candidateCount: candidates.length,
+    titles: candidates.slice(0, 10).map(item => ({
+        title: item?.title || "",
+        year: item?.year || 0,
+        url: item?.url || ""
+    }))
+});
 
-                return title &&
-                    (title.includes(wanted) || wanted.includes(title));
-            }) ||
-            candidates.find(item =>
-                movieYear &&
-                item.year &&
-                Number(item.year) === Number(movieYear)
-            ) ||
-            candidates[0];
+const excludedUrls = new Set(
+    (Array.isArray(excludedCandidateUrls)
+        ? excludedCandidateUrls
+        : []
+    ).map(url => String(url || "").trim())
+);
 
-        if (!candidate?.url) {
-            console.warn(TAG, "CANDIDATE URL MISSING");
-            return [];
-        }
+const availableCandidates = candidates.filter(item =>
+    item?.url &&
+    !excludedUrls.has(String(item.url).trim())
+);
+
+if (!availableCandidates.length) {
+    console.log(TAG, "NO UNTRIED CANDIDATES:", {
+        query,
+        excluded: [...excludedUrls]
+    });
+    return [];
+}
+
+// =====================================================
+// ONFLIX — SHARED IDENTITY VALIDATION
+// =====================================================
+
+const onflixIdentity = {
+    title: query,
+    titles: [
+        query,
+        ...(Array.isArray(titleVariants)
+            ? titleVariants
+            : [])
+    ],
+    year: Number(movieYear) || 0,
+    identityYear: Number(movieYear) || 0
+};
+
+// Chỉ giữ ứng viên vượt qua kiểm tra tên và năm.
+// Không tự chọn candidatePool[0] khi chưa xác minh.
+let candidatePool = availableCandidates;
+
+const identityChecks = availableCandidates.map(item => ({
+    item,
+    validation: movinaValidateProviderCandidate(
+        item,
+        onflixIdentity
+    )
+}));
+
+const identityMatchedCandidates =
+    identityChecks
+        .filter(entry => entry.validation.accepted)
+        .map(entry => entry.item);
+
+console.info(TAG, "IDENTITY VALIDATION:", {
+    inputCount: availableCandidates.length,
+    acceptedCount: identityMatchedCandidates.length,
+    rejected: identityChecks
+        .filter(entry => !entry.validation.accepted)
+        .slice(0, 15)
+        .map(entry => ({
+            title: entry.item?.title || "",
+            year: entry.item?.year || 0,
+            url: entry.item?.url || "",
+            reason: entry.validation.reason
+        }))
+});
+
+candidatePool = identityMatchedCandidates;
+
+// Tiếp tục lọc mùa trên những ứng viên đã xác minh danh tính.
+if (
+    streamType === "series" &&
+    Number(seasonNumber) > 0
+) {
+    const seasonChecks = candidatePool.map(item => ({
+        item,
+        status: movinaGetSeasonMatchStatus(
+            [
+                item?.title,
+                item?.url,
+                item?.slug
+            ],
+            seasonNumber
+        )
+    }));
+
+    const seasonMatches = seasonChecks
+        .filter(entry => entry.status === "match")
+        .map(entry => entry.item);
+
+    const hasExplicitSeason =
+        seasonChecks.some(
+            entry =>
+                entry.status === "match" ||
+                entry.status === "mismatch"
+        );
+
+    if (seasonMatches.length > 0) {
+        candidatePool = seasonMatches;
+
+    } else if (hasExplicitSeason) {
+        console.warn(
+            TAG,
+            "REJECT: NO CANDIDATE FOR REQUESTED SEASON",
+            {
+                requestedSeason: Number(seasonNumber),
+                candidates: seasonChecks.map(entry => ({
+                    title: entry.item?.title || "",
+                    status: entry.status,
+                    url: entry.item?.url || ""
+                }))
+            }
+        );
+
+        return [];
+    }
+}
+
+const candidate = candidatePool[0] || null;
+
+if (!candidate?.url) {
+    console.warn(TAG, "NO VERIFIED IDENTITY CANDIDATE:", {
+        query,
+        year: movieYear,
+        candidateCount: availableCandidates.length
+    });
+
+    return [];
+}
+
+if (!candidate?.url) {
+    console.warn(TAG, "CANDIDATE URL MISSING");
+    return [];
+}
 
         console.info(TAG, "SELECTED MOVIE:", JSON.stringify({
             query,
@@ -32627,17 +36960,6 @@ async function fetchOnflixProvider(
             url: candidate.url,
             streamType
         }));
-
-        if (
-            movieYear &&
-            candidate.year &&
-            Math.abs(Number(candidate.year) - Number(movieYear)) > 1
-        ) {
-            console.warn(TAG, "YEAR MISMATCH:", {
-                wanted: movieYear,
-                found: candidate.year
-            });
-        }
 
         // 2. Tải trang thông tin phim — chẩn đoán điểm dừng.
 console.info(TAG, "DETAIL REQUEST START:", JSON.stringify({
@@ -32696,21 +37018,71 @@ try {
             // FIX: phim lẻ vẫn cần record để gọi resolver.
             // Không tạo records: [] nếu onflixLoad đã trích xuất được.
             selected = episodes[0] || null;
-        } else if (episodes.length) {
-            const targetEpisode = Math.max(
-                1,
-                Number(episodeNumber) || 1
+
+} else if (episodes.length) {
+    let targetEpisode = Math.max(
+        1,
+        Number(episodeNumber) || 1
+    );
+
+    if (Number(seasonNumber) > 1) {
+        if (
+            seasonContext?.verified === true &&
+            Number(seasonContext.globalEpisode) > 0
+        ) {
+            targetEpisode =
+                Number(seasonContext.globalEpisode);
+
+            console.info(
+                TAG,
+                "VERIFIED GLOBAL EPISODE:",
+                JSON.stringify({
+                    season: Number(seasonNumber),
+                    episode: Number(episodeNumber),
+                    globalEpisode: targetEpisode,
+                    previousSeasonCounts:
+                        seasonContext.previousSeasonCounts
+                })
+            );
+        } else {
+            console.warn(
+                TAG,
+                "GLOBAL EPISODE NOT VERIFIED — REFUSING WRONG EPISODE",
+                JSON.stringify({
+                    seasonNumber,
+                    episodeNumber
+                })
             );
 
-            selected = episodes.find(
-                episode => Number(episode.number) === targetEpisode
-            ) || episodes[targetEpisode - 1] || null;
-
-            if (!selected) {
-                console.warn(TAG, "EPISODE NOT FOUND:", targetEpisode);
-                return [];
-            }
+            return [];
         }
+    }
+
+    selected = episodes.find(
+        episode =>
+            Number(episode.number) === targetEpisode
+    ) || null;
+
+    if (!selected) {
+        console.warn(
+            TAG,
+            "EPISODE NOT FOUND:",
+            targetEpisode
+        );
+        return [];
+    }
+
+    console.info(
+        TAG,
+        "VERIFIED EPISODE SELECTED:",
+        JSON.stringify({
+            requestedSeason: seasonNumber,
+            requestedEpisode: episodeNumber,
+            selectedEpisode: selected.number,
+            selectedName: selected.name
+        })
+    );
+}
 
         let linkInput;
 
@@ -32884,13 +37256,47 @@ try {
             }
         }
 
-        console.info(TAG, "STREAM COUNT:", JSON.stringify({
-            total: streams.length,
-            direct: streams.filter(item => Boolean(item.url)).length,
-            external: streams.filter(item => Boolean(item.externalUrl)).length
-        }));
+console.info(TAG, "STREAM COUNT:", JSON.stringify({
+    total: streams.length,
+    direct: streams.filter(item => Boolean(item.url)).length,
+    external: streams.filter(item => Boolean(item.externalUrl)).length
+}));
 
-        return streams;
+// Nếu trang hiện tại không trả được stream,
+// thử URL ứng viên tiếp theo chưa được kiểm tra.
+// Giới hạn tối đa 3 trang để tránh vòng lặp và request quá nhiều.
+if (
+    streams.length === 0 &&
+    excludedUrls.size < 2
+) {
+    const nextExcludedUrls = [
+        ...excludedUrls,
+        String(candidate.url).trim()
+    ];
+
+    console.info(
+        TAG,
+        "RETRY NEXT CANDIDATE:",
+        {
+            failedUrl: candidate.url,
+            nextAttempt: nextExcludedUrls.length + 1
+        }
+    );
+
+return await fetchOnflixProvider(
+    movieName,
+    movieYear,
+    seasonNumber,
+    episodeNumber,
+    streamType,
+    seasonContext,
+    nextExcludedUrls,
+    titleVariants
+);
+
+}
+
+return streams;
 
 
     } catch (error) {
@@ -33009,10 +37415,23 @@ async function scrapePhimLongTieng(
             ""
         ).trim();
 
-    const supportTargetYear =
-        context.targetYear ||
-        targetYear ||
-        null;
+const supportIdentityYear =
+    Number(context.identityYear) || 0;
+
+const supportIdentityImdbId =
+    String(context.imdbId || "")
+        .trim()
+        .toLowerCase();
+
+const supportTargetYear =
+    /^tt\d+$/i.test(supportIdentityImdbId) &&
+    supportIdentityYear > 0
+        ? supportIdentityYear
+        : (
+            context.targetYear ||
+            targetYear ||
+            null
+        );
 
     const supportSeasonNumber =
         context.seasonNumber !== undefined &&
@@ -33245,11 +37664,25 @@ async function scrapePhimLongTieng(
         const streamHost =
             streamUrl.hostname.toLowerCase();
 
+        // Loại riêng Rophim S6 đã xác nhận không phát được.
+        // Giữ nguyên Rophim S1 /file/play/.
+        if (
+            /^player\.rophim12\.com$/i.test(streamHost) &&
+            /^\/stream\/play-b(?:\/|$)/i.test(streamUrl.pathname)
+        ) {
+            console.log(
+                "[PHIMLONGTIENG] SKIP UNWORKING ROPHIM SERVER:",
+                streamUrl.href
+            );
+            return;
+        }
+
         // =================================================
         // CHỈ PROXY CÁC SERVER PHIMLONGTIENG
         // =================================================
 
-        const is1PhimHost =
+
+const is1PhimHost =
     /^(?:www\.)?1phim\d+\.com$/i.test(streamHost);
 
 const is8PhimHost =
@@ -33258,57 +37691,94 @@ const is8PhimHost =
 const isRophimHost =
     /^player\.rophim12\.com$/i.test(streamHost);
 
+const isFbcdmHost =
+    /^(?:www\.)?fbcdm\.net$/i.test(streamHost);
+
 const isCloudbetaHost =
     /^api\.cloudbeta\.win$/i.test(streamHost);
 
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(streamHost);
 
+// CDN được CloudStream PhimLongTieng hỗ trợ.
+const isByteTransformHost =
+    isPltByteTransformUrl(streamUrl.href);
+
 const allowedHost =
     is1PhimHost ||
     is8PhimHost ||
     isRophimHost ||
+    isFbcdmHost ||
     isCloudbetaHost ||
-    isCbPlayHost;
+    isCbPlayHost ||
+    isByteTransformHost;
 
-        if (!allowedHost) {
+if (!allowedHost) {
 
-            console.log(
-                "[PHIMLONGTIENG] Host không nằm trong proxy:",
-                streamHost
-            );
+    console.log(
+        "[PHIMLONGTIENG] Host không nằm trong proxy:",
+        streamHost
+    );
 
-            return;
+    return;
 
-        }
+}
 
-        // =================================================
-        // REFERER THEO HOST
-        // =================================================
 
-        let streamReferer;
+// =================================================
+// REFERER THEO HOST
+// =================================================
 
-        if (isCbPlayHost) {
+let streamReferer;
 
-            streamReferer =
-                "https://play.cbplay.live/";
+if (isCbPlayHost) {
 
-        } else if (
+    streamReferer =
+        streamHost.endsWith(".live")
+            ? "https://play.cbplay.live/"
+            : "https://play.cbplay.cc/";
+
+} else if (
     is1PhimHost ||
     is8PhimHost ||
     isRophimHost ||
     isCloudbetaHost
 ) {
-    streamReferer = streamUrl.origin + "/";
+
+    streamReferer =
+        streamUrl.origin + "/";
+
+} else if (isByteTransformHost) {
+
+    streamReferer =
+        referer || streamUrl.origin + "/";
+
 }
 
-        // =================================================
-        // TẠO URL PROXY VERCEL
-        // =================================================
 
-        const proxyUrl =
-            "https://my-strem-addon.vercel.app/phimlongtieng/hls?url=" +
-            encodeURIComponent(url);
+// =================================================
+// GIỮ REFERER GỐC KHI ĐƯA QUA PROXY
+// =================================================
+
+const effectiveReferer =
+    isCbPlayHost
+        ? streamReferer
+        : (
+            referer ||
+            streamReferer ||
+            streamUrl.origin + "/"
+        );
+
+
+// =================================================
+// TẠO URL PROXY VERCEL
+// =================================================
+
+const proxyUrl =
+    "https://my-strem-addon.vercel.app/phimlongtieng/hls?url=" +
+    encodeURIComponent(url) +
+    "&referer=" +
+    encodeURIComponent(effectiveReferer);
 
         // =================================================
         // LOG
@@ -34938,26 +39408,23 @@ title:
 // Vietsub, Lồng Tiếng và Thuyết Minh được xếp hạng
 // dựa trên mức độ khớp phim, không dựa vào loại tiếng Việt.
 
-                        if (
-                            /(?:phần|phan)\s*(?:hai|2|ba|3|bon|4|năm|5)\b/i.test(
-                                item.title
-                            )
-                        ) {
-
-                            score -=
-                                2500;
-
-                        }
+                        const candidateSeason =
+                            movinaDetectSeasonNumber([
+                                item?.title,
+                                item?.href
+                            ]);
 
                         if (
-                            /\b(?:part|season|mùa)\s*(?:2|3|4|5)\b/i.test(
-                                item.title
-                            )
+                            supportSeasonNumber > 0 &&
+                            candidateSeason ===
+                                Number(supportSeasonNumber)
                         ) {
-
-                            score -=
-                                2500;
-
+                            score += 3500;
+                        } else if (
+                            supportSeasonNumber > 0 &&
+                            candidateSeason > 0
+                        ) {
+                            score -= 2500;
                         }
 
                         return {
@@ -35180,21 +39647,110 @@ title:
             );
         };
 
+        // Ứng viên Việt hóa có thể không trùng tên tiếng Anh,
+        // nhưng vẫn được nhận nếu xác nhận đúng mùa và có
+        // ít nhất một từ khóa tên phim đủ đặc trưng.
+        const pltSeasonMatches =
+            supportSeasonNumber > 0
+                ? ranked.filter(candidate => {
+                    const candidateSeason =
+                        movinaDetectSeasonNumber([
+                            candidate?.title,
+                            candidate?.href
+                        ]);
+
+                    if (
+                        candidateSeason !==
+                        Number(supportSeasonNumber)
+                    ) {
+                        return false;
+                    }
+
+                    const candidateWords = new Set(
+                        pltNormalizeCandidateText(
+                            candidate?.title
+                        )
+                            .split(" ")
+                            .filter(word => word.length >= 5)
+                    );
+
+                    const sharedDistinctiveWords =
+                        pltTargetTitleWords.filter(word =>
+                            word.length >= 5 &&
+                            candidateWords.has(word)
+                        );
+
+                    return sharedDistinctiveWords.length >= 1;
+                })
+                : [];
+
+        console.log(
+            "[PHIMLONGTIENG] EXACT SEASON MATCHES:",
+            pltSeasonMatches.map(candidate => ({
+                title: candidate.title,
+                href: candidate.href,
+                season: supportSeasonNumber
+            }))
+        );
+
         // Fallback độc lập với phiên bản ngôn ngữ:
         // chỉ dùng khi chưa có bằng chứng khớp tiêu đề,
         // năm hoặc series gốc.
         //
         // Không yêu cầu ứng viên phải có bản Vietsub/Lồng Tiếng
         // cùng tên làm đối chứng.
+
+        // -----------------------------------------------------
+        // LOCALIZED FALLBACK — STRICT IDENTITY GUARD
+        //
+        // Không chấp nhận ứng viên chỉ vì:
+        // - Có bản Vietsub / Lồng Tiếng
+        // - Có cùng số mùa
+        // - Có tập 1
+        //
+        // Khi không có tên hoặc năm xác nhận,
+        // yêu cầu ít nhất 2 từ đặc trưng trùng nhau.
+        // -----------------------------------------------------
+
+        
+        // -----------------------------------------------------
+        // LOCALIZED FALLBACK — DETAIL-VERIFIED
+        //
+        // Chỉ mở fallback khi:
+        // - Đang tìm phim bộ.
+        // - Có năm phát hành cần xác minh.
+        // - Không có ứng viên khớp tên, năm hoặc series gốc.
+        //
+        // Tên tiếng Anh và tên Việt có thể hoàn toàn khác nhau.
+        // Vì vậy không bắt buộc phải có từ chung.
+        //
+        // Đây chỉ là bước đưa ứng viên vào kiểm tra detail,
+        // KHÔNG phải xác nhận ứng viên đúng phim.
+        // -----------------------------------------------------
+
+        
         const pltLocalizedFallbackMatches =
+            (
+                supportStreamType === "series" ||
+                supportStreamType === "movie"
+            ) &&
+            pltTargetYear > 0 &&
             pltDirectMatches.length === 0 &&
             pltYearMatches.length === 0 &&
             pltOriginalSeriesMatches.length === 0
-                ? ranked.filter(candidate =>
-                    pltIsVietnameseVersion(candidate) &&
-                    !pltIsSequelCandidate(candidate) &&
-                    Number(candidate?.score || 0) >= 0
-                )
+                ? ranked
+                    .filter(candidate => {
+                        if (
+                            !pltIsVietnameseVersion(candidate) ||
+                            pltIsSequelCandidate(candidate) ||
+                            Number(candidate?.score || 0) < 0
+                        ) {
+                            return false;
+                        }
+
+                        return true;
+                    })
+                    .slice(0, 6)
                 : [];
 
         const pltHasSafeLocalizedFallback =
@@ -35223,7 +39779,8 @@ title:
                     ...pltDirectMatches,
                     ...pltYearMatches,
                     ...pltOriginalSeriesMatches,
-                    ...pltLocalizedFallbackMatches
+                    ...pltLocalizedFallbackMatches,
+                    ...pltSeasonMatches
                 ].map(candidate => [
                     String(candidate?.href || candidate?.title || ""),
                     candidate
@@ -35246,6 +39803,20 @@ title:
                     const text = String(
                         `${candidate?.title || ""} ${candidate?.href || ""}`
                     );
+
+                    const candidateSeason =
+                        movinaDetectSeasonNumber([
+                            candidate?.title,
+                            candidate?.href
+                        ]);
+
+                    if (
+                        supportSeasonNumber > 0 &&
+                        candidateSeason ===
+                            Number(supportSeasonNumber)
+                    ) {
+                        return true;
+                    }
 
                     const explicitYears =
                         text.match(/\b(?:19|20)\d{2}\b/g) || [];
@@ -35612,55 +40183,82 @@ title:
                 // 14.5. YEAR
                 // ==================================================
 
-                let yearScore =
-                    0;
+let yearScore = 0;
 
-                if (
-                    supportTargetYear &&
-                    detailYear
-                ) {
+const detailSeason =
+    movinaDetectSeasonNumber([
+        selected?.title,
+        selected?.href,
+        detailTitle
+    ]);
 
-                    if (
-                        Number(
-                            detailYear
-                        ) ===
-                        Number(
-                            supportTargetYear
-                        )
-                    ) {
+if (
+    supportTargetYear &&
+    detailYear
+) {
+    const exactYearMatch =
+        Number(detailYear) === Number(supportTargetYear);
 
-                        yearScore =
-                            4500;
+    const explicitRequestedSeason =
+        supportSeasonNumber > 0 &&
+        detailSeason === Number(supportSeasonNumber);
 
-                        finalScore +=
-                            yearScore;
+    // Nếu khác năm, chỉ được giữ ứng viên mùa riêng
+    // khi tên gốc hoặc nguồn đối chiếu xác nhận chính xác.
+        const originalIdentityWords =
+        normalizeText(supportOriginalName)
+            .split(/\s+/)
+            .filter(word => word.length >= 3);
 
-                    } else {
+    const hasDistinctiveOriginalTitle =
+        originalIdentityWords.length >= 2;
 
-                        yearScore =
-                            -6000;
+    const seasonIdentityConfirmed =
+        supportStreamType === "series" &&
+        explicitRequestedSeason &&
+        (
+            (
+                hasDistinctiveOriginalTitle &&
+                originalSimilarity >= 0.75
+            ) ||
+            contextBestSimilarity >= 1
+        );
 
-                        finalScore +=
-                            yearScore;
+    if (exactYearMatch) {
+        yearScore = 4500;
+        finalScore += yearScore;
 
-                        console.log(
-                            "[PHIMLONGTIENG] Reject candidate: DETAIL YEAR MISMATCH",
-                            {
-                                targetYear:
-                                    Number(
-                                        supportTargetYear
-                                    ),
+    } else if (seasonIdentityConfirmed) {
+        console.log(
+            "[PHIMLONGTIENG] SEASON YEAR DIFFERENCE ACCEPTED BY IDENTITY:",
+            {
+                targetYear: supportTargetYear,
+                detailYear,
+                detailSeason,
+                originalSimilarity,
+                contextBestSimilarity
+            }
+        );
 
-                                detailYear:
-                                    detailYear
-                            }
-                        );
+    } else {
+        yearScore = -6000;
+        finalScore += yearScore;
 
-                        continue;
+        console.log(
+            "[PHIMLONGTIENG] REJECT: DETAIL YEAR / IDENTITY MISMATCH",
+            {
+                targetYear: Number(supportTargetYear),
+                detailYear: Number(detailYear),
+                requestedSeason: supportSeasonNumber,
+                detailSeason,
+                originalSimilarity,
+                contextBestSimilarity
+            }
+        );
 
-                    }
-
-                }
+        continue;
+    }
+}
 
                 console.log(
                     "[PHIMLONGTIENG] DETAIL MATCH SCORE:",
@@ -36925,18 +41523,1325 @@ return finalStreams;
 //
 // ============================================================
 
+// [PHIMHDCS] HDC M3 PLAYER HTTP RESOLVER
+// Resolve play.streamxemphimhd.site/m3/ through the original HDC guard flow.
+// This helper does not modify existing direct M3U8/MP4 or other providers.
+
+// [PHIMHDCS] HDC M3 PLAYER HTTP RESOLVER
+// Port luồng resolveInnerIframe -> processHdcApi từ CloudStream.
+// Chỉ xử lý HDC player URL; không can thiệp direct M3U8/MP4,
+// FHDC, NC, StreamC hoặc các provider khác.
+
+async function phimhdcsResolveHdcPlayer(
+    playerUrl,
+    parentPageUrl
+) {
+    const logPrefix = "[PHIMHDCS][HDC-PLAYER]";
+
+    const userAgent =
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36";
+
+    const timeout = 15000;
+
+    const parseJson = value => {
+        if (typeof value !== "string") return value;
+
+        try {
+            return JSON.parse(value);
+        } catch (_) {
+            return value;
+        }
+    };
+
+    const cleanUrl = value => {
+        let result = String(value || "")
+            .replace(/\\u0026/gi, "&")
+            .replace(/\\u003d/gi, "=")
+            .replace(/\\\//g, "/")
+            .replace(/&amp;/gi, "&")
+            .trim();
+
+        if (
+            result.startsWith("'") ||
+            result.startsWith('"')
+        ) {
+            result = result.slice(1, -1);
+        }
+
+        return result;
+    };
+
+    try {
+        if (
+            typeof playerUrl !== "string" ||
+            !playerUrl.trim()
+        ) {
+            throw new Error("Missing HDC player URL");
+        }
+
+        const initialUrl = new URL(playerUrl).href;
+        const parentUrl = parentPageUrl || initialUrl;
+
+        // -------------------------------------------------
+        // 1. TẢI PLAYER /m3/
+        // -------------------------------------------------
+
+        const initialResponse = await axios.get(initialUrl, {
+            headers: {
+                "User-Agent": userAgent,
+                "Accept":
+                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                "Accept-Language": "vi-VN,vi;q=0.9",
+                "Referer": parentUrl
+            },
+            timeout,
+            maxRedirects: 8,
+            responseType: "text",
+            validateStatus: status =>
+                status >= 200 && status < 400
+        });
+
+        let currentUrl =
+            initialResponse.request?.res?.responseUrl ||
+            initialResponse.config?.url ||
+            initialUrl;
+
+        let currentHtml =
+            String(initialResponse.data || "");
+
+        if (!currentHtml) {
+            throw new Error("Empty initial HDC player page");
+        }
+
+        console.log(
+            logPrefix,
+            "INITIAL PAGE:",
+            {
+                status: initialResponse.status,
+                length: currentHtml.length,
+                url: currentUrl
+            }
+        );
+
+        // -------------------------------------------------
+        // 2. RESOLVE INNER IFRAME
+        // Tương ứng resolveInnerIframe() trong Smali.
+        // -------------------------------------------------
+
+        let innerFrameUrl = "";
+
+        try {
+            const $ = cheerio.load(currentHtml);
+
+            const iframeSrc =
+                $("iframe[src]").first().attr("src") || "";
+
+            if (iframeSrc) {
+                innerFrameUrl = new URL(
+                    iframeSrc,
+                    currentUrl
+                ).href;
+            }
+        } catch (iframeParseError) {
+            console.log(
+                logPrefix,
+                "IFRAME PARSE ERROR:",
+                iframeParseError.message
+            );
+        }
+
+        if (innerFrameUrl) {
+            console.log(
+                logPrefix,
+                "INNER IFRAME FOUND:",
+                innerFrameUrl
+            );
+
+            const iframeResponse = await axios.get(
+                innerFrameUrl,
+                {
+                    headers: {
+                        "User-Agent": userAgent,
+                        "Accept":
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                        "Accept-Language": "vi-VN,vi;q=0.9",
+                        "Referer": currentUrl
+                    },
+httpsAgent: PHIMHDCS_FHDC_HTTPS_AGENT,
+                    timeout,
+                    maxRedirects: 8,
+                    responseType: "text",
+                    validateStatus: status =>
+                        status >= 200 && status < 400
+                }
+            );
+
+            currentUrl =
+                iframeResponse.request?.res?.responseUrl ||
+                iframeResponse.config?.url ||
+                innerFrameUrl;
+
+            currentHtml =
+                String(iframeResponse.data || "");
+
+            if (!currentHtml) {
+                throw new Error("Empty inner iframe page");
+            }
+
+            console.log(
+                logPrefix,
+                "INNER IFRAME LOADED:",
+                {
+                    status: iframeResponse.status,
+                    length: currentHtml.length,
+                    url: currentUrl
+                }
+            );
+        } else {
+            console.log(
+                logPrefix,
+                "NO INNER IFRAME - USE INITIAL PLAYER PAGE"
+            );
+        }
+
+        // -------------------------------------------------
+        // 3. EXTRACT VIDEO HASH
+        // Ưu tiên URL iframe cuối, sau đó mới đến HTML.
+        // -------------------------------------------------
+
+        const hashUrlMatch = currentUrl.match(
+            /\/(?:video|embed|hls)\/([a-f0-9]{32})(?:[/?#]|$)/i
+        );
+
+        const hashHtmlMatch = currentHtml.match(
+            /(?:hash|data)\s*[:=]\s*['"]([a-f0-9]{32})['"]/i
+        );
+
+        const videoHash =
+            hashUrlMatch?.[1] ||
+            hashHtmlMatch?.[1] ||
+            "";
+
+        if (!videoHash) {
+            throw new Error(
+                "Cannot find HDC hash after resolving inner iframe"
+            );
+        }
+
+        // -------------------------------------------------
+        // 4. DISCOVER API DOMAIN
+        // -------------------------------------------------
+
+        const apiMatch = currentHtml.match(
+            /(https?:\/\/[^/"'\s]+)\/player\/index\.php/i
+        );
+
+        const currentOrigin =
+            new URL(currentUrl).origin;
+
+        const apiDomain = (
+            apiMatch?.[1] ||
+            currentOrigin
+        ).replace(/\/+$/, "");
+
+        const apiHost =
+            new URL(apiDomain).host;
+
+        console.log(
+            logPrefix,
+            "PLAYER IDENTIFIED:",
+            {
+                hash: videoHash,
+                apiDomain,
+                iframeUrl: currentUrl
+            }
+        );
+
+        // -------------------------------------------------
+        // 5. BUILD X-FP-RUNTIME
+        // Theo sáu trường trong hdcFpRuntime() của Smali.
+        // -------------------------------------------------
+
+        const monotonicMs = Number(
+            process.hrtime.bigint() / 1000000n
+        ) % 100000;
+
+        const fpRuntimeRaw = [
+            String(Date.now()),
+            apiHost,
+            "/video/" + videoHash,
+            "412x915",
+            "vi-VN",
+            String(monotonicMs)
+        ].join("|");
+
+        const fpRuntime = Buffer
+            .from(fpRuntimeRaw, "utf8")
+            .toString("base64");
+
+        // -------------------------------------------------
+        // 6. EXACT XHR HEADERS
+        // -------------------------------------------------
+
+        const xhrHeaders = {
+            "User-Agent": userAgent,
+            "Accept":
+                "application/json, text/javascript, */*; q=0.01",
+            "Accept-Language": "vi-VN,vi;q=0.9",
+            "X-Requested-With": "XMLHttpRequest",
+            "Origin": apiDomain,
+            "Referer": currentUrl,
+            "Sec-Fetch-Dest": "empty",
+            "Sec-Fetch-Mode": "cors",
+            "Sec-Fetch-Site": "same-origin"
+        };
+
+        // -------------------------------------------------
+        // 7. ACQUIRE GUARD TOKEN
+        // -------------------------------------------------
+
+        let guardToken = "";
+
+        try {
+            const guardBody = new URLSearchParams({
+                t: String(Date.now()),
+                fp_runtime: fpRuntime,
+                id: videoHash
+            }).toString();
+
+            const guardResponse = await axios.post(
+                apiDomain + "/player/guard_issue.php",
+                guardBody,
+                {
+                    headers: {
+                        ...xhrHeaders,
+                        "Content-Type":
+                            "application/x-www-form-urlencoded; charset=UTF-8",
+                        "X-FP-Runtime": fpRuntime
+                    },
+                    timeout,
+                    maxRedirects: 5
+                }
+            );
+
+            const guardData =
+                parseJson(guardResponse.data);
+
+            guardToken =
+                guardData?.token ||
+                guardData?.fp_guard ||
+                guardData?.data?.token ||
+                "";
+
+            console.log(
+                logPrefix,
+                "GUARD RESULT:",
+                guardToken
+                    ? "TOKEN RECEIVED"
+                    : "NO TOKEN"
+            );
+
+        } catch (guardError) {
+            console.log(
+                logPrefix,
+                "GUARD REQUEST FAILED:",
+                guardError.response?.status ||
+                guardError.message
+            );
+        }
+
+        // -------------------------------------------------
+        // 8. CALL getVideo
+        // -------------------------------------------------
+
+        const videoBody = new URLSearchParams({
+            hash: videoHash,
+            r: parentUrl,
+            fp_guard: guardToken
+        }).toString();
+
+        const videoResponse = await axios.post(
+            apiDomain +
+                "/player/index.php?data=" +
+                encodeURIComponent(videoHash) +
+                "&do=getVideo",
+            videoBody,
+            {
+                headers: {
+                    ...xhrHeaders,
+                    "Content-Type":
+                        "application/x-www-form-urlencoded; charset=UTF-8",
+                    ...(guardToken
+                        ? { "X-FP-Guard": guardToken }
+                        : {})
+                },
+                timeout: 18000,
+                maxRedirects: 5
+            }
+        );
+
+        const videoData =
+            parseJson(videoResponse.data);
+
+        if (
+            !videoData ||
+            typeof videoData !== "object"
+        ) {
+            throw new Error(
+                "getVideo returned an invalid response"
+            );
+        }
+
+        // Smali VideoResponse sử dụng hai trường này.
+        const videoSource = cleanUrl(
+            videoData.videoSource ||
+            videoData.video_source ||
+            ""
+        );
+
+        const securedLink = cleanUrl(
+            videoData.securedLink ||
+            videoData.secured_link ||
+            ""
+        );
+
+        const candidates = [
+            videoSource,
+            securedLink
+        ].filter((url, index, list) =>
+            /^https?:\/\//i.test(url) &&
+            list.indexOf(url) === index
+        );
+
+        if (!candidates.length) {
+            console.log(
+                logPrefix,
+                "GETVIDEO RESPONSE:",
+                JSON.stringify(videoData).slice(0, 1500)
+            );
+
+            throw new Error(
+                "getVideo has no videoSource or securedLink"
+            );
+        }
+
+        console.log(
+            logPrefix,
+            "VIDEO SOURCES:",
+            {
+                videoSource: Boolean(videoSource),
+                securedLink: Boolean(securedLink),
+                count: candidates.length
+            }
+        );
+
+        // -------------------------------------------------
+// 9. SIGN + VERIFY HDC MASTER PLAYLIST
+// Chỉ chấp nhận URL thực sự trả về nội dung HLS.
+// -------------------------------------------------
+
+let resolvedUrl = "";
+
+for (const candidate of candidates) {
+    let targetUrl = candidate;
+
+    const needsSigning =
+        candidate === securedLink ||
+        /master|secured/i.test(candidate);
+
+    if (needsSigning) {
+        try {
+            const signBody = new URLSearchParams({
+                id: videoHash,
+                url: candidate
+            }).toString();
+
+            const signResponse = await axios.post(
+                apiDomain + "/player/master_sign.php",
+                signBody,
+                {
+                    headers: {
+                        ...xhrHeaders,
+                        "User-Agent": userAgent,
+                        "Content-Type":
+                            "application/x-www-form-urlencoded; charset=UTF-8"
+                    },
+                    timeout,
+                    maxRedirects: 5
+                }
+            );
+
+            const signData =
+                parseJson(signResponse.data);
+
+            const signedUrl = cleanUrl(
+                typeof signData === "string"
+                    ? signData
+                    : (
+                        signData?.url ||
+                        signData?.data?.url ||
+                        ""
+                    )
+            );
+
+            if (/^https?:\/\//i.test(signedUrl)) {
+                targetUrl = signedUrl;
+            }
+
+        } catch (signError) {
+            console.log(
+                logPrefix,
+                "MASTER SIGN FAILED:",
+                signError.response?.status ||
+                signError.message
+            );
+        }
+    }
+
+    try {
+        const parsedTarget = new URL(targetUrl);
+
+        if (
+            parsedTarget.protocol !== "https:" &&
+            parsedTarget.protocol !== "http:"
+        ) {
+            continue;
+        }
+
+        const playlistResponse = await axios.get(
+            parsedTarget.href,
+            {
+                headers: {
+                    "User-Agent": userAgent,
+                    "Accept": "*/*",
+                    "Referer": currentUrl,
+                    "Sec-Fetch-Dest": "empty",
+                    "Sec-Fetch-Mode": "cors",
+                    "Sec-Fetch-Site": "same-origin"
+                },
+                timeout,
+                maxRedirects: 5,
+                responseType: "text",
+                transformResponse: [
+                    data => data
+                ],
+                validateStatus: status =>
+                    status >= 200 && status < 400
+            }
+        );
+
+        const playlistText =
+            String(playlistResponse.data || "")
+                .replace(/^\uFEFF/, "")
+                .trim();
+
+        const finalPlaylistUrl =
+            playlistResponse.request?.res?.responseUrl ||
+            parsedTarget.href;
+
+        if (!playlistText.startsWith("#EXTM3U")) {
+            console.warn(
+                logPrefix,
+                "INVALID MASTER PLAYLIST:",
+                {
+                    host: parsedTarget.host,
+                    status: playlistResponse.status,
+                    length: playlistText.length,
+                    preview: playlistText.slice(0, 120)
+                }
+            );
+
+            continue;
+        }
+
+        resolvedUrl = finalPlaylistUrl;
+
+        console.log(
+            logPrefix,
+            "MASTER PLAYLIST VERIFIED:",
+            {
+                host: new URL(resolvedUrl).host,
+                length: playlistText.length,
+                hasVariants:
+                    /#EXT-X-STREAM-INF/i.test(playlistText),
+                hasSegments:
+                    /#EXTINF/i.test(playlistText)
+            }
+        );
+
+        break;
+
+    } catch (verifyError) {
+        console.warn(
+            logPrefix,
+            "MASTER PLAYLIST VERIFY FAILED:",
+            {
+                candidate: targetUrl,
+                status: verifyError.response?.status || 0,
+                error: verifyError.message
+            }
+        );
+    }
+}
+
+if (!resolvedUrl) {
+    throw new Error(
+        "HDC returned no valid #EXTM3U master playlist"
+    );
+}
+
+        console.log(
+            logPrefix,
+            "RESOLVE SUCCESS:",
+            {
+                hash: videoHash,
+                host: new URL(resolvedUrl).host,
+                path: new URL(resolvedUrl).pathname
+            }
+        );
+
+        return {
+            success: true,
+            url: resolvedUrl,
+            hash: videoHash,
+            apiDomain,
+            referer: currentUrl
+        };
+
+    } catch (error) {
+        console.log(
+            logPrefix,
+            "RESOLVE FAILED:",
+            error.response?.status ||
+            error.message
+        );
+
+        return {
+            success: false,
+            error:
+                error.message ||
+                "HDC player resolution failed"
+        };
+    }
+}
+
+
+// ============================================================
+// [PHIMHDCS-FHDC-002] FHDC TIKTOK MANIFEST RESOLVER
+// Port processFhdcAndTiktok() + fetchFhdcManifest() từ Smali.
+// ============================================================
+
+async function phimhdcsResolveFhdcManifest(
+    playerUrl,
+    parentPageUrl = ""
+) {
+    const logPrefix = "[PHIMHDCS][FHDC]";
+
+    const userAgent =
+        "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+        "(KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36";
+
+    const timeout = 15000;
+
+    const headers = referer => ({
+        "User-Agent": userAgent,
+        "Accept": "*/*",
+        "Accept-Language":
+            "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7",
+        "Referer": referer,
+        "X-Requested-With": "XMLHttpRequest",
+        "Sec-CH-UA":
+            '"Chromium";v="148", "Not/A)Brand";v="99"',
+        "Sec-CH-UA-Mobile": "?1",
+        "Sec-CH-UA-Platform": '"Android"',
+        "Sec-Fetch-Dest": "empty",
+        "Sec-Fetch-Mode": "cors",
+        "Sec-Fetch-Site": "same-origin",
+        "Sec-Fetch-Storage-Access": "none",
+        "DNT": "1",
+        "Sec-GPC": "1",
+        "Cache-Control": "no-cache",
+        "Pragma": "no-cache"
+    });
+
+    const parseJson = value => {
+        if (typeof value !== "string") return value;
+
+        try {
+            return JSON.parse(value);
+        } catch (_) {
+            return null;
+        }
+    };
+
+    try {
+        const initialUrl = new URL(playerUrl);
+
+        if (
+            initialUrl.protocol !== "https:" ||
+            !/(?:^|\.)tiktok\.phimhdc\./i.test(
+                initialUrl.hostname
+            )
+        ) {
+            throw new Error("Invalid FHDC TikTok URL");
+        }
+
+        // ----------------------------------------------------
+        // 1. LOAD PLAYER PAGE
+        // ----------------------------------------------------
+
+        let currentUrl = initialUrl.href;
+        let currentHtml = "";
+
+        const parentReferer =
+            parentPageUrl || initialUrl.origin + "/";
+
+        const firstResponse = await axios.get(
+            currentUrl,
+            {
+                headers: {
+                    ...headers(parentReferer),
+                    "Accept":
+                        "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                },
+        httpsAgent: PHIMHDCS_FHDC_HTTPS_AGENT,
+                timeout,
+                maxRedirects: 8,
+                responseType: "text",
+                validateStatus: status =>
+                    status >= 200 && status < 400
+            }
+        );
+
+        currentUrl =
+            firstResponse.request?.res?.responseUrl ||
+            firstResponse.config?.url ||
+            currentUrl;
+
+        currentHtml =
+    String(firstResponse.data || "");
+
+// Lưu HTML của trang đầu tiên để tìm jobId
+// kể cả khi jobId nằm ở trang cha.
+const pageHtmlCandidates = [currentHtml];
+
+if (!currentHtml) {
+            throw new Error("FHDC player page is empty");
+        }
+
+        // ----------------------------------------------------
+        // 2. RESOLVE INNER IFRAMES
+        // ----------------------------------------------------
+
+let earlyTokenPromise = null;
+let earlyTokenOrigin = "";
+
+        for (let depth = 0; depth < 3; depth++) {
+            const $ = cheerio.load(currentHtml);
+
+            const iframeSrc =
+                $("iframe[src]").first().attr("src") || "";
+
+            if (!iframeSrc) break;
+
+            const nextUrl = new URL(
+                iframeSrc,
+                currentUrl
+            );
+
+            if (
+                nextUrl.protocol !== "https:" ||
+                !/phimhdc\./i.test(nextUrl.hostname)
+            ) {
+                break;
+            }
+
+            if (nextUrl.href === currentUrl) break;
+
+// =====================================================
+// EARLY JS TOKEN PREFETCH
+// Chỉ chạy khi jobId đã có trong HTML hiện tại
+// và iframe cùng origin với trang cha.
+// =====================================================
+
+if (!earlyTokenPromise) {
+    const normalizedCurrentHtml =
+        String(currentHtml || "")
+            .replace(/\\"/g, '"')
+            .replace(/&quot;/gi, '"')
+            .replace(/&#34;/gi, '"')
+            .replace(/\\u0022/gi, '"');
+
+    const earlyJobMatch =
+        normalizedCurrentHtml.match(
+            /"jobId"\s*:\s*"([a-f0-9-]{36})"/i
+        );
+
+    if (
+        earlyJobMatch?.[1] &&
+        nextUrl.origin === new URL(currentUrl).origin
+    ) {
+        const earlyJobId = earlyJobMatch[1];
+
+        earlyTokenOrigin = nextUrl.origin;
+
+        earlyTokenPromise = axios.get(
+            earlyTokenOrigin +
+                "/api/js-token?name=play_guard&jobId=" +
+                encodeURIComponent(earlyJobId),
+            {
+                headers: headers(nextUrl.href),
+httpsAgent: PHIMHDCS_FHDC_HTTPS_AGENT,
+                timeout,
+                maxRedirects: 5
+            }
+        )
+        .then(response => {
+            const tokenData =
+                parseJson(response.data);
+
+            return (
+                tokenData?.token ||
+                tokenData?.data?.token ||
+                tokenData?.playGuard ||
+                ""
+            );
+        })
+        .catch(error => {
+            console.log(
+                logPrefix,
+                "EARLY JS TOKEN ERROR:",
+                error.response?.status ||
+                error.message
+            );
+
+            return "";
+        });
+    }
+}
+
+            const iframeResponse = await axios.get(
+                nextUrl.href,
+                {
+                    headers: {
+                        ...headers(currentUrl),
+                        "Accept":
+                            "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                    },
+httpsAgent: PHIMHDCS_FHDC_HTTPS_AGENT,
+                    timeout,
+                    maxRedirects: 8,
+                    responseType: "text",
+                    validateStatus: status =>
+                        status >= 200 && status < 400
+                }
+            );
+
+            currentUrl =
+                iframeResponse.request?.res?.responseUrl ||
+                iframeResponse.config?.url ||
+                nextUrl.href;
+
+            currentHtml =
+    String(iframeResponse.data || "");
+
+// Giữ lại HTML của từng tầng iframe.
+pageHtmlCandidates.push(currentHtml);
+
+if (!currentHtml) {
+                throw new Error("FHDC iframe page is empty");
+            }
+        }
+
+        const currentParsedUrl =
+            new URL(currentUrl);
+
+        if (
+            currentParsedUrl.protocol !== "https:" ||
+            !/phimhdc\./i.test(currentParsedUrl.hostname)
+        ) {
+            throw new Error("FHDC iframe host rejected");
+        }
+
+        // ----------------------------------------------------
+        // 3. EXTRACT KEY / DELIVERY / JOB ID
+        // ----------------------------------------------------
+
+        const key =
+            currentParsedUrl.searchParams.get("key") ||
+            (
+                currentUrl.match(
+                    /[?&]key=([a-zA-Z0-9-]+)/i
+                ) || []
+            )[1] ||
+            "";
+
+        const delivery =
+            currentParsedUrl.searchParams.get("delivery") ||
+            (
+                currentUrl.match(
+                    /[?&]delivery=([^&]+)/i
+                ) || []
+            )[1] ||
+            "direct";
+
+        // Tìm jobId ở tất cả các tầng HTML:
+// trang embed ban đầu và những iframe đã mở.
+let jobId = "";
+
+for (
+    let htmlIndex = pageHtmlCandidates.length - 1;
+    htmlIndex >= 0;
+    htmlIndex--
+) {
+    const normalizedHtml =
+        String(pageHtmlCandidates[htmlIndex] || "")
+            .replace(/\\"/g, '"')
+            .replace(/&quot;/gi, '"')
+            .replace(/&#34;/gi, '"')
+            .replace(/\\u0022/gi, '"');
+
+    const jobMatch =
+        normalizedHtml.match(
+            /"jobId"\s*:\s*"([a-f0-9-]{36})"/i
+        );
+
+    if (jobMatch?.[1]) {
+        jobId = jobMatch[1];
+        break;
+    }
+}
+
+        if (!key) {
+            throw new Error("FHDC key not found");
+        }
+
+        if (!jobId) {
+            throw new Error("FHDC jobId not found");
+        }
+
+        // Token bootstrap dự phòng theo regex Smali.
+        const bootstrapMatch =
+            currentHtml.match(
+                /"token"\s*:\s*"(v1\.[0-9]+\.[a-f0-9]{24}\.[a-f0-9]{32}\.[a-f0-9]{64})"/i
+            );
+
+        const bootstrapToken =
+            bootstrapMatch?.[1] || "";
+
+        const baseUrl =
+            currentParsedUrl.origin;
+
+        // ----------------------------------------------------
+        // 4. GET PLAY GUARD TOKEN
+        // Smali: /api/js-token?name=play_guard&jobId=...
+        // ----------------------------------------------------
+
+let playGuard = "";
+
+// Ưu tiên token đã được lấy song song với iframe.
+if (
+    earlyTokenPromise &&
+    earlyTokenOrigin === baseUrl
+) {
+    playGuard = await earlyTokenPromise;
+
+}
+
+// Nếu không có token sớm hoặc token sớm không hợp lệ,
+// giữ nguyên request dự phòng như cơ chế cũ.
+if (!playGuard) {
+    try {
+
+        const tokenResponse = await axios.get(
+            baseUrl +
+                "/api/js-token?name=play_guard&jobId=" +
+                encodeURIComponent(jobId),
+            {
+                headers: headers(currentUrl),
+httpsAgent: PHIMHDCS_FHDC_HTTPS_AGENT,
+                timeout,
+                maxRedirects: 5
+            }
+        );
+
+        const tokenData =
+            parseJson(tokenResponse.data);
+
+        playGuard =
+            tokenData?.token ||
+            tokenData?.data?.token ||
+            tokenData?.playGuard ||
+            "";
+
+    } catch (tokenError) {
+        console.log(
+            logPrefix,
+            "JS TOKEN ERROR:",
+            tokenError.response?.status ||
+            tokenError.message
+        );
+    }
+}
+
+        if (!playGuard) {
+            playGuard = bootstrapToken;
+        }
+
+        if (!playGuard) {
+            throw new Error("FHDC playGuard token unavailable");
+        }
+
+        // ----------------------------------------------------
+        // 5. GENERATE PLAYBACK WINDOW UUID
+        // ----------------------------------------------------
+
+        const pw = crypto.randomUUID();
+
+        // ----------------------------------------------------
+        // 6. POST MASTER INLINE
+        // Smali: fetchFhdcManifest()
+        // ----------------------------------------------------
+
+        const masterResponse = await axios.post(
+            baseUrl + "/api/master-inline",
+            {
+                jobId,
+                delivery,
+                playGuard,
+                pw
+            },
+            {
+                headers: {
+                    ...headers(currentUrl),
+                    "Content-Type": "application/json",
+                    "Origin": baseUrl,
+                    "X-Play-Guard": playGuard,
+                    "X-Playback-Window": pw
+                },
+httpsAgent: PHIMHDCS_FHDC_HTTPS_AGENT,
+                timeout: 20000,
+                maxRedirects: 5
+            }
+        );
+
+        const masterData =
+            parseJson(masterResponse.data);
+
+        const manifest =
+            typeof masterData === "string"
+                ? masterData
+                : (
+                    masterData?.manifest ||
+                    masterData?.data?.manifest ||
+                    ""
+                );
+
+        const manifestText =
+            String(manifest || "")
+                .replace(/^\uFEFF/, "")
+                .trim();
+
+        if (!manifestText.startsWith("#EXTM3U")) {
+            console.log(
+                logPrefix,
+                "MASTER INLINE INVALID:",
+                {
+                    status: masterResponse.status,
+                    response:
+                        JSON.stringify(masterData).slice(0, 1000)
+                }
+            );
+
+            throw new Error(
+                "FHDC master-inline did not return #EXTM3U"
+            );
+        }
+
+        console.log(
+            logPrefix,
+            "MASTER INLINE SUCCESS:",
+            {
+                length: manifestText.length,
+                hasVariants:
+                    /#EXT-X-STREAM-INF/i.test(manifestText),
+                hasSegments:
+                    /#EXTINF/i.test(manifestText)
+            }
+        );
+
+        return {
+            success: true,
+            manifest: manifestText,
+            baseUrl,
+            referer: currentUrl,
+            key,
+            delivery
+        };
+
+    } catch (error) {
+        console.error(
+            logPrefix,
+            "RESOLVE FAILED:",
+            error.response?.status ||
+            error.message
+        );
+
+        return {
+            success: false,
+            error:
+                error.message ||
+                "FHDC resolver failed"
+        };
+    }
+}
+
 async function scrapePhimHDCS(
     movieName,
     movieYear = 0,
     seasonNumber = 0,
     episodeNumber = 0,
-    streamType = "movie"
+    streamType = "movie",
+    titleVariants = [],
+    imdbId = "",
+    seasonContext = null
 ) {
 
     const streams = [];
 
-    const BASE_URL =
-        "https://phimhdcss.com";
+    const requestedTitleVariants = [
+        movieName,
+        ...(Array.isArray(titleVariants) ? titleVariants : [])
+    ]
+        .map(value => String(value || "").replace(/\s+/g, " ").trim())
+        .filter(Boolean)
+        .filter((value, index, list) => list.indexOf(value) === index);
+
+    // =====================================================
+    // PHIMAPI IMDb LOOKUP
+    // Không phụ thuộc Map cache giữa các Vercel instance.
+    // =====================================================
+
+    const normalizedPhimhdcsImdbId =
+        String(imdbId || "").trim().toLowerCase();
+
+    if (/^tt\d+$/i.test(normalizedPhimhdcsImdbId)) {
+        const imdbLookupStartedAt = Date.now();
+
+        console.log(
+            "[PHIMHDCS] PHIMAPI IMDb LOOKUP START:",
+            normalizedPhimhdcsImdbId
+        );
+
+        try {
+            const imdbResponse = await axios.get(
+                "https://phimapi.com/imdb/title/" +
+                    encodeURIComponent(normalizedPhimhdcsImdbId),
+                {
+                    timeout: 4000,
+                    headers: {
+                        "User-Agent": "Mozilla/5.0",
+                        "Accept": "application/json"
+                    }
+                }
+            );
+
+            const imdbData = imdbResponse.data || {};
+
+            const phimApiItem =
+                imdbData?.movie ||
+                imdbData?.data?.movie ||
+                imdbData?.data?.item ||
+                imdbData?.item ||
+                null;
+
+            if (
+                phimApiItem &&
+                typeof phimApiItem === "object" &&
+                phimApiItem.name
+            ) {
+                const candidateImdbId = String(
+                    phimApiItem?.imdb?.id ||
+                    phimApiItem?.imdb_id ||
+                    phimApiItem?.imdbId ||
+                    ""
+                ).trim().toLowerCase();
+
+                const candidateType = String(
+                    phimApiItem?.type ||
+                    phimApiItem?.tmdb?.type ||
+                    ""
+                ).trim().toLowerCase();
+
+                const candidateYear =
+                    Number(
+                        phimApiItem?.year ||
+                        phimApiItem?.release_year ||
+                        0
+                    ) || 0;
+
+                const expectedSeries =
+                    streamType === "series";
+
+                const explicitSeriesTypes = [
+                    "series",
+                    "tv",
+                    "tvshow",
+                    "tvshows"
+                ];
+
+                const explicitMovieTypes = [
+                    "movie",
+                    "single",
+                    "phim-le"
+                ];
+
+                const typeMatches =
+                    !candidateType ||
+                    (
+                        expectedSeries
+                            ? !explicitMovieTypes.includes(candidateType)
+                            : !explicitSeriesTypes.includes(candidateType)
+                    );
+
+                const imdbMatches =
+                    !candidateImdbId ||
+                    candidateImdbId === normalizedPhimhdcsImdbId;
+
+                const yearMatches =
+                    !movieYear ||
+                    !candidateYear ||
+                    Math.abs(candidateYear - Number(movieYear)) <= 1;
+
+                const phimApiSeason =
+                    movinaDetectSeasonNumber([
+                        phimApiItem?.name,
+                        phimApiItem?.origin_name,
+                        phimApiItem?.original_name,
+                        phimApiItem?.slug
+                    ]);
+
+                const phimApiSeasonMatches =
+                    streamType === "series" &&
+                    Number(seasonNumber) > 0 &&
+                    phimApiSeason === Number(seasonNumber);
+
+                if (
+                    phimApiItem.slug &&
+                                        imdbMatches &&
+                    typeMatches &&
+                    (
+                        yearMatches ||
+                        phimApiSeasonMatches
+                    )
+                ) {
+                    requestedTitleVariants.push(
+                        phimApiItem.name,
+                        phimApiItem.origin_name,
+                        phimApiItem.original_name,
+                        phimApiItem.title
+                    );
+
+                    console.log(
+                        "[PHIMHDCS] PHIMAPI IMDb LOOKUP MATCH:",
+                        JSON.stringify({
+                            imdbId: normalizedPhimhdcsImdbId,
+                            name: phimApiItem.name,
+                            originName: phimApiItem.origin_name || "",
+                            year: candidateYear,
+                            type: candidateType,
+                            slug: phimApiItem.slug
+                        })
+                    );
+                } else {
+                    console.warn(
+                        "[PHIMHDCS] PHIMAPI IMDb LOOKUP REJECTED:",
+                        JSON.stringify({
+                            imdbId: normalizedPhimhdcsImdbId,
+                            candidateImdbId,
+                            name: phimApiItem.name || "",
+                            year: candidateYear,
+                            requestedYear: movieYear,
+                            type: candidateType,
+                            imdbMatches,
+                            typeMatches,
+                            yearMatches
+                        })
+                    );
+                }
+            } else {
+                console.log(
+                    "[PHIMHDCS] PHIMAPI IMDb LOOKUP EMPTY"
+                );
+            }
+
+            console.log(
+                "[PHIMHDCS] PHIMAPI IMDb LOOKUP COMPLETE:",
+                Date.now() - imdbLookupStartedAt,
+                "ms"
+            );
+
+        } catch (imdbLookupError) {
+            console.error(
+                "[PHIMHDCS] PHIMAPI IMDb LOOKUP ERROR:",
+                JSON.stringify({
+                    imdbId: normalizedPhimhdcsImdbId,
+                    status: imdbLookupError?.response?.status || 0,
+                    code: imdbLookupError?.code || "",
+                    message:
+                        imdbLookupError?.message ||
+                        String(imdbLookupError)
+                })
+            );
+        }
+    }
+
+    const finalRequestedTitleVariants = [
+        ...new Set(
+            requestedTitleVariants
+                .map(value =>
+                    String(value || "")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                )
+                .filter(Boolean)
+        )
+    ];
+
+    console.log(
+        "[PHIMHDCS] REQUESTED TITLE VARIANTS:",
+        JSON.stringify(finalRequestedTitleVariants)
+    );
+
+    const PHIMHDCS_DOMAINS = [
+    "https://filmhdc.com",
+    "https://phimhdcss.com"
+];
+
+let BASE_URL = PHIMHDCS_DOMAINS[0];
+
+function isPhimHDCSUrl(value) {
+    try {
+        const host = new URL(value).hostname.toLowerCase();
+
+        const allowedHosts = [
+            ...PHIMHDCS_DOMAINS.map(
+                domain => new URL(domain).hostname.toLowerCase()
+            ),
+            new URL(BASE_URL).hostname.toLowerCase()
+        ];
+
+        return allowedHosts.some(
+            root =>
+                host === root ||
+                host.endsWith("." + root)
+        );
+
+    } catch (e) {
+        return false;
+    }
+}
 
     // ========================================================
     // HELPER
@@ -37113,27 +43018,494 @@ async function scrapePhimHDCS(
             streamType
         );
 
+        
         // ====================================================
-        // 1. SEARCH
+        // 1. SEARCH — FILMHDC PRIMARY / PHIMHDCSS FALLBACK
         // ====================================================
 
-        const searchUrl =
-            BASE_URL +
-            "/?search=" +
-            encodeURIComponent(
-                movieName
-            ).replace(
-                /%20/g,
-                "+"
+        const searchDomains = [
+            ...PHIMHDCS_DOMAINS
+        ];
+
+        const candidates = [];
+        let fallbackCandidates = [];
+
+        const searchTarget =
+            normalizeTitle(movieName);
+
+        for (
+            const searchDomain of searchDomains
+        ) {
+
+            BASE_URL = searchDomain;
+
+            const searchUrl =
+                BASE_URL +
+                "/?search=" +
+                encodeURIComponent(
+                    movieName
+                ).replace(
+                    /%20/g,
+                    "+"
+                );
+
+            console.log(
+                "[PHIMHDCS] SEARCH ATTEMPT:",
+                {
+                    domain: searchDomain,
+                    url: searchUrl
+                }
             );
 
-        console.log(
-            "[PHIMHDCS] SEARCH URL:",
-            searchUrl
-        );
+            try {
 
-        const searchRes =
-            await axios.get(
+                const searchRes =
+                    await axios.get(
+                        searchUrl,
+                        {
+                            headers: {
+                                "User-Agent":
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+                                "Accept":
+                                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
+                            },
+                            timeout: 10000,
+                            maxRedirects: 5
+                        }
+                    );
+
+                // Nhận diện domain thực tế sau redirect.
+                const resolvedSearchUrl =
+                    searchRes.request?.res?.responseUrl ||
+                    searchUrl;
+
+                try {
+
+                    const resolvedOrigin =
+                        new URL(
+                            resolvedSearchUrl
+                        ).origin;
+
+                    if (
+                        resolvedOrigin.startsWith("https://")
+                    ) {
+                        BASE_URL =
+                            resolvedOrigin;
+                    }
+
+                } catch (e) {}
+
+                console.log(
+                    "[PHIMHDCS] SEARCH RESOLVED DOMAIN:",
+                    BASE_URL
+                );
+
+                const searchHtml =
+                    String(
+                        searchRes.data ||
+                        ""
+                    );
+
+                const parseSearch =
+                    cheerio.load(
+                        searchHtml
+                    );
+
+                const domainCandidates = [];
+
+                function addSearchCandidate(
+                    href,
+                    title
+                ) {
+
+                    const cleanTitle =
+                        String(
+                            title || ""
+                        ).trim();
+
+                    if (
+                        !href ||
+                        !cleanTitle
+                    ) {
+                        return;
+                    }
+
+                    const url =
+                        makeAbsoluteUrl(
+                            href
+                        );
+
+                    if (
+                        !url ||
+                        !isPhimHDCSUrl(url)
+                    ) {
+                        return;
+                    }
+
+                    domainCandidates.push({
+
+                        url: url,
+
+                        title: cleanTitle,
+
+                        year:
+                            extractYear(
+                                cleanTitle
+                            )
+
+                    });
+
+                }
+
+                // --------------------------------------------
+                // PARSER CHÍNH
+                // --------------------------------------------
+
+                parseSearch(
+                    "li.item a[href]"
+                ).each(
+                    function () {
+
+                        const node =
+                            parseSearch(this);
+
+                        addSearchCandidate(
+                            node.attr("href"),
+                            node.attr("title") ||
+                            node.text()
+                        );
+
+                    }
+                );
+
+                // --------------------------------------------
+                // FALLBACK PARSER
+                // --------------------------------------------
+
+                if (
+                    domainCandidates.length === 0
+                ) {
+
+                    const itemPattern =
+                        /<li\s+class="item[^"]*">[\s\S]*?<a\s+href="([^"]+)"\s+title="([^"]+)"/gi;
+
+                    let match;
+
+                    while (
+                        (
+                            match =
+                                itemPattern.exec(
+                                    searchHtml
+                                )
+                        ) !== null
+                    ) {
+
+                        addSearchCandidate(
+                            match[1],
+                            match[2]
+                        );
+
+                    }
+
+                }
+
+                console.log(
+                    "[PHIMHDCS] DOMAIN SEARCH RESULTS:",
+                    {
+                        domain: BASE_URL,
+                        count: domainCandidates.length
+                    }
+                );
+
+                // Ưu tiên domain có kết quả gần với tên phim.
+
+
+                const searchTitleVariants = [
+                    movieName,
+                    ...finalRequestedTitleVariants
+                ]
+                    .map(value =>
+                        normalizeTitle(value)
+                    )
+                    .filter(value =>
+                        value.length >= 4
+                    );
+
+                const hasTitleMatch =
+                    domainCandidates.some(candidate => {
+
+                        const candidateTitle =
+                            normalizeTitle(
+                                candidate.title
+                            );
+
+                        if (
+                            !candidateTitle ||
+                            candidateTitle.length < 4
+                        ) {
+                            return false;
+                        }
+
+                        return searchTitleVariants.some(
+                            requestedTitle => {
+
+                                return (
+                                    candidateTitle === requestedTitle ||
+                                    (
+                                        requestedTitle.length >= 7 &&
+                                        candidateTitle.includes(requestedTitle)
+                                    ) ||
+                                    (
+                                        candidateTitle.length >= 7 &&
+                                        requestedTitle.includes(candidateTitle)
+                                    )
+                                );
+
+                            }
+                        );
+
+                    });
+
+                if (
+                    hasTitleMatch
+                ) {
+
+                    candidates.push(
+                        ...domainCandidates
+                    );
+
+                    console.log(
+                        "[PHIMHDCS] DOMAIN MATCH:",
+                        BASE_URL
+                    );
+
+                    break;
+
+                }
+
+                // Giữ kết quả đầu tiên làm phương án dự phòng,
+                // nhưng vẫn thử domain tiếp theo.
+                if (
+                    domainCandidates.length > 0 &&
+                    fallbackCandidates.length === 0
+                ) {
+
+                    fallbackCandidates =
+                        domainCandidates;
+
+                }
+
+            } catch (searchError) {
+
+                console.log(
+                    "[PHIMHDCS] DOMAIN SEARCH FAILED:",
+                    {
+                        domain: searchDomain,
+                        status:
+                            searchError?.response?.status || 0,
+                        error:
+                            searchError?.message || String(searchError)
+                    }
+                );
+
+            }
+
+        }
+
+        // Nếu không domain nào có kết quả khớp tên phim,
+        // dùng kết quả đầu tiên để giữ hành vi cũ.
+        if (
+            candidates.length === 0 &&
+            fallbackCandidates.length > 0
+        ) {
+
+            candidates.push(
+                ...fallbackCandidates
+            );
+
+        }
+
+        // ====================================================
+        // 2. NẾU CẢ HAI DOMAIN KHÔNG CÓ KẾT QUẢ
+        //    THỬ TRUY CẬP FILMHDC ĐỂ NHẬN DIỆN URL HIỆN TẠI
+        // ====================================================
+
+        if (
+            candidates.length === 0
+        ) {
+
+            BASE_URL =
+                PHIMHDCS_DOMAINS[0];
+
+            console.log(
+                "[PHIMHDCS] BOTH SEARCH DOMAINS FAILED — PROBE FILMHDC"
+            );
+
+            try {
+
+                const homeRes =
+                    await axios.get(
+                        BASE_URL + "/",
+                        {
+                            headers: {
+                                "User-Agent":
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+                                "Accept":
+                                    "text/html,application/xhtml+xml,*/*"
+                            },
+                            timeout: 8000,
+                            maxRedirects: 5
+                        }
+                    );
+
+                const resolvedHomeUrl =
+                    homeRes.request?.res?.responseUrl ||
+                    BASE_URL + "/";
+
+                try {
+
+                    const resolvedOrigin =
+                        new URL(
+                            resolvedHomeUrl
+                        ).origin;
+
+                    if (
+                        resolvedOrigin.startsWith("https://")
+                    ) {
+
+                        BASE_URL =
+                            resolvedOrigin;
+
+                    }
+
+                } catch (e) {}
+
+                // Nếu trang cung cấp canonical URL,
+                // ưu tiên origin của canonical URL.
+                const homePage =
+                    cheerio.load(
+                        String(
+                            homeRes.data || ""
+                        )
+                    );
+
+                const canonicalUrl =
+                    homePage(
+                        'link[rel="canonical"]'
+                    ).attr("href");
+
+                if (
+                    canonicalUrl
+                ) {
+
+                    try {
+
+                        const canonicalOrigin =
+                            new URL(
+                                canonicalUrl,
+                                BASE_URL + "/"
+                            );
+
+                        if (
+                            canonicalOrigin.protocol === "https:"
+                        ) {
+
+                            BASE_URL =
+                                canonicalOrigin.origin;
+
+                        }
+
+                    } catch (e) {}
+
+                }
+
+                console.log(
+                    "[PHIMHDCS] FILMHDC ACCESS URL:",
+                    {
+                        resolved: resolvedHomeUrl,
+                        activeBase: BASE_URL
+                    }
+                );
+
+            } catch (homeError) {
+
+                console.log(
+                    "[PHIMHDCS] FILMHDC HOMEPAGE PROBE FAILED:",
+                    homeError?.response?.status ||
+                    homeError?.message ||
+                    homeError
+                );
+
+            }
+
+        }
+
+
+// ====================================================
+// [PHIMHDCS-IDENTITY-SEARCH-V2]
+// MULTI-ALIAS SEARCH
+// Tìm tên Việt, tên Anh, tên gốc và tên thay thế.
+// Ưu tiên filmhdc.com trước phimhdcss.com.
+// ====================================================
+
+const phimhdcsSearchKeywords = [
+    ...new Set(
+        finalRequestedTitleVariants
+            .map(value =>
+                String(value || "")
+                    .replace(/\s+/g, " ")
+                    .trim()
+            )
+            .filter(value => value.length >= 3)
+    )
+]
+    .filter(value =>
+        normalizeTitle(value) !==
+        normalizeTitle(movieName)
+    )
+    .slice(0, 8);
+
+console.log(
+    "[PHIMHDCS] MULTI-ALIAS SEARCH START:",
+    JSON.stringify({
+        primary: movieName,
+        aliases: phimhdcsSearchKeywords,
+        year: movieYear,
+        imdbId: normalizedPhimhdcsImdbId || null
+    })
+);
+
+const phimhdcsAliasTasks = [];
+
+for (const domain of PHIMHDCS_DOMAINS) {
+    for (const keyword of phimhdcsSearchKeywords) {
+        phimhdcsAliasTasks.push({
+            domain,
+            keyword
+        });
+    }
+}
+
+let phimhdcsAliasTaskIndex = 0;
+
+async function phimhdcsAliasSearchWorker() {
+    while (
+        phimhdcsAliasTaskIndex <
+        phimhdcsAliasTasks.length
+    ) {
+        const task =
+            phimhdcsAliasTasks[
+                phimhdcsAliasTaskIndex++
+            ];
+
+        const searchUrl =
+            task.domain +
+            "/?search=" +
+            encodeURIComponent(task.keyword)
+                .replace(/%20/g, "+");
+
+        try {
+            const response = await axios.get(
                 searchUrl,
                 {
                     headers: {
@@ -37142,153 +43514,155 @@ async function scrapePhimHDCS(
                         "Accept":
                             "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8"
                     },
-                    timeout: 10000
+                    timeout: 8000,
+                    maxRedirects: 5
                 }
             );
 
-        const searchHtml =
-            String(
-                searchRes.data ||
-                ""
-            );
+            const resolvedUrl =
+                response.request?.res?.responseUrl ||
+                searchUrl;
 
-        const parseSearch =
-            cheerio.load(
-                searchHtml
-            );
+            const searchOrigin =
+                new URL(resolvedUrl).origin;
 
-        // ====================================================
-        // 2. LẤY DANH SÁCH KẾT QUẢ
-        // ====================================================
+            const $aliasSearch =
+                cheerio.load(
+                    String(response.data || "")
+                );
 
-        const candidates = [];
+            let added = 0;
 
-        parseSearch(
-            "li.item a[href]"
-        ).each(
-            function () {
+            function addAliasCandidate(href, title) {
+                const cleanTitle =
+                    String(title || "")
+                        .replace(/\s+/g, " ")
+                        .trim();
 
+                if (!href || !cleanTitle) return;
+
+                let absoluteUrl = "";
+
+                try {
+                    absoluteUrl =
+                        new URL(
+                            href,
+                            searchOrigin
+                        ).href;
+                } catch (e) {
+                    return;
+                }
+
+                if (!isPhimHDCSUrl(absoluteUrl)) {
+                    return;
+                }
+
+                const exists = candidates.some(
+                    item => item.url === absoluteUrl
+                );
+
+                if (exists) return;
+
+                candidates.push({
+                    url: absoluteUrl,
+                    title: cleanTitle,
+                    year: extractYear(cleanTitle),
+                    matchedKeyword: task.keyword
+                });
+
+                added++;
+            }
+
+            $aliasSearch(
+                "li.item a[href]"
+            ).each(function () {
                 const node =
-                    parseSearch(
-                        this
-                    );
+                    $aliasSearch(this);
 
-                const href =
-                    String(
-                        node.attr(
-                            "href"
-                        ) ||
-                        ""
-                    ).trim();
+                addAliasCandidate(
+                    node.attr("href"),
+                    node.attr("title") ||
+                    node.text()
+                );
+            });
 
-                const title =
-                    String(
-                        node.attr(
-                            "title"
-                        ) ||
-                        node.text() ||
-                        ""
-                    ).trim();
+            if (added === 0) {
+                $aliasSearch("li.item").each(
+                    function () {
+                        const node =
+                            $aliasSearch(this);
 
-                if (
-                    !href ||
-                    !title
-                ) {
-                    return;
-                }
+                        const anchor =
+                            node.find("a[href]").first();
 
-                const url =
-                    makeAbsoluteUrl(
-                        href
-                    );
-
-                if (
-                    !url.includes(
-                        "phimhdcss.com"
-                    )
-                ) {
-                    return;
-                }
-
-                candidates.push({
-
-                    url:
-                        url,
-
-                    title:
-                        title,
-
-                    year:
-                        extractYear(
-                            title
-                        )
-
-                });
-
-            }
-        );
-
-        // ====================================================
-        // FALLBACK PARSER
-        // ====================================================
-
-        if (
-            candidates.length === 0
-        ) {
-
-            const itemPattern =
-                /<li\s+class="item[^"]*">[\s\S]*?<a\s+href="([^"]+)"\s+title="([^"]+)"/gi;
-
-            let match;
-
-            while (
-                (
-                    match =
-                    itemPattern.exec(
-                        searchHtml
-                    )
-                ) !== null
-            ) {
-
-                candidates.push({
-
-                    url:
-                        makeAbsoluteUrl(
-                            match[1]
-                        ),
-
-                    title:
-                        String(
-                            match[2] ||
-                            ""
-                        ).trim(),
-
-                    year:
-                        extractYear(
-                            match[2]
-                        )
-
-                });
-
+                        addAliasCandidate(
+                            anchor.attr("href"),
+                            anchor.attr("title") ||
+                            anchor.text()
+                        );
+                    }
+                );
             }
 
+            console.log(
+                "[PHIMHDCS] ALIAS SEARCH COMPLETE:",
+                JSON.stringify({
+                    keyword: task.keyword,
+                    domain: task.domain,
+                    status: response.status,
+                    added
+                })
+            );
+
+        } catch (error) {
+            console.log(
+                "[PHIMHDCS] ALIAS SEARCH ERROR:",
+                JSON.stringify({
+                    keyword: task.keyword,
+                    domain: task.domain,
+                    status:
+                        error?.response?.status || 0,
+                    message:
+                        error?.message || String(error)
+                })
+            );
         }
+    }
+}
 
-        const uniqueCandidates =
-            [];
+await Promise.all(
+    Array.from(
+        {
+            length: Math.min(
+                3,
+                phimhdcsAliasTasks.length
+            )
+        },
+        () => phimhdcsAliasSearchWorker()
+    )
+);
 
-        const seenUrls =
-            new Set();
+console.log(
+    "[PHIMHDCS] MULTI-ALIAS SEARCH COMPLETE:",
+    JSON.stringify({
+        keywords: phimhdcsSearchKeywords.length,
+        candidates: candidates.length
+    })
+);
+
+        // ====================================================
+        // LOẠI BỎ URL TRÙNG
+        // ====================================================
+
+        const uniqueCandidates = [];
+        const seenUrls = new Set();
 
         for (
-            const candidate
-            of candidates
+            const candidate of candidates
         ) {
 
             if (
-                seenUrls.has(
-                    candidate.url
-                )
+                seenUrls.has(candidate.url)
             ) {
                 continue;
             }
@@ -37305,7 +43679,10 @@ async function scrapePhimHDCS(
 
         console.log(
             "[PHIMHDCS] SEARCH RESULTS:",
-            uniqueCandidates.length
+            {
+                domain: BASE_URL,
+                count: uniqueCandidates.length
+            }
         );
 
         if (
@@ -37319,180 +43696,694 @@ async function scrapePhimHDCS(
             addFallback();
 
             return streams;
+
         }
 
+
         // ====================================================
-        // 3. CHỌN PHIM
+        // 3. CHỌN PHIM — TITLE + ORIGINAL TITLE + KEYWORDS
         // ====================================================
 
         const target =
-            normalizeTitle(
-                movieName
-            );
+            normalizeTitle(movieName);
 
-        let selectedMovie =
-            null;
+        function normalizeAliasTitle(value) {
+            return normalizeTitle(value)
+                .replace(/\b(19|20)\d{2}\b/g, " ")
+                .replace(/\s+/g, " ")
+                .trim();
+        }
 
-        let selectedScore =
-            -Infinity;
 
-        for (
-            const candidate
-            of uniqueCandidates
-        ) {
-
-            let score =
-                0;
-
-            const candidateTitle =
-                normalizeTitle(
-                    candidate.title
-                );
-
-            // ------------------------------------------------
-            // TITLE
-            // ------------------------------------------------
+        function getAliasMatchScore(alias) {
+            const normalizedAlias =
+                normalizeAliasTitle(alias);
 
             if (
-                candidateTitle ===
-                target
+                !normalizedAlias ||
+                normalizedAlias.length < 4
             ) {
+                return 0;
+            }
 
-                score +=
-                    1000;
+            let bestScore = 0;
 
-            } else if (
-                candidateTitle.includes(
-                    target
-                ) &&
-                target.length >= 4
+            for (const requested of finalRequestedTitleVariants) {
+                const normalizedRequested =
+                    normalizeAliasTitle(requested);
+
+                if (
+                    !normalizedRequested ||
+                    normalizedRequested.length < 4
+                ) {
+                    continue;
+                }
+
+                if (normalizedAlias === normalizedRequested) {
+                    bestScore = Math.max(bestScore, 1200);
+                    continue;
+                }
+
+                if (
+                    normalizedAlias.length >= 7 &&
+                    normalizedRequested.length >= 7 &&
+                    (
+                        normalizedAlias.includes(normalizedRequested) ||
+                        normalizedRequested.includes(normalizedAlias)
+                    )
+                ) {
+                    bestScore = Math.max(bestScore, 600);
+                }
+            }
+
+            return bestScore;
+        }
+
+        let selectedMovie = null;
+let selectedScore = -Infinity;
+let selectedDetailHtml = "";
+let selectedDetailUrl = "";
+
+        // Tải trang chi tiết của các ứng viên để lấy tên thay thế.
+        // Không dùng tên hiển thị trên kết quả tìm kiếm làm căn cứ duy nhất.
+
+        // ====================================================
+        // [PHIMHDCS-DETAIL-LIMITER]
+        // Giới hạn tối đa 2 request Detail đồng thời.
+        // Tránh bắn hàng loạt request sang hai domain.
+        // ====================================================
+
+        let phimhdcsDetailActive = 0;
+        const phimhdcsDetailWaiters = [];
+
+        async function withPhimhdcsDetailLimit(task) {
+            if (phimhdcsDetailActive >= 2) {
+                await new Promise(resolve => {
+                    phimhdcsDetailWaiters.push(resolve);
+                });
+            }
+
+            phimhdcsDetailActive++;
+
+            try {
+                return await task();
+            } finally {
+                phimhdcsDetailActive--;
+
+                const next =
+                    phimhdcsDetailWaiters.shift();
+
+                if (next) {
+                    next();
+                }
+            }
+        }
+
+        const candidateDetailResults =
+            await Promise.allSettled(
+                uniqueCandidates.map(candidate =>
+    withPhimhdcsDetailLimit(async () => {
+
+                    const candidateStartedAt = Date.now();
+
+                    console.log(
+                        "[PHIMHDCS] DETAIL REQUEST START:",
+                        JSON.stringify({
+                            title: candidate.title || "",
+                            url: candidate.url
+                        })
+                    );
+
+                    const candidateParsedUrl =
+                        new URL(candidate.url);
+
+                    const detailOrigins = [
+                        BASE_URL,
+                        ...PHIMHDCS_DOMAINS
+                    ].filter(
+                        (origin, index, list) =>
+                            list.indexOf(origin) === index
+                    );
+
+                    let response = null;
+                    let html = "";
+                    let lastDetailError = null;
+                    let successfulDetailUrl = "";
+
+                    for (const detailOrigin of detailOrigins) {
+                        const detailUrl =
+                            detailOrigin +
+                            candidateParsedUrl.pathname +
+                            candidateParsedUrl.search +
+                            candidateParsedUrl.hash;
+
+                        console.log(
+                            "[PHIMHDCS] DETAIL ATTEMPT START:",
+                            JSON.stringify({
+                                title: candidate.title || "",
+                                url: detailUrl
+                            })
+                        );
+
+                        try {                       
+
+const detailAttemptStartedAt = Date.now();
+
+console.log(
+    "[PHIMHDCS] DETAIL HTTP DISPATCH:",
+    JSON.stringify({
+        title: candidate.title || "",
+        url: detailUrl,
+        origin: detailOrigin,
+        timeout: 6000
+    })
+);
+
+// QUAN TRỌNG: dùng response đã khai báo ở bên ngoài.
+// Không đổi thành const response hoặc let response.
+response = await axios.get(
+    detailUrl,
+    {
+        headers: {
+            "User-Agent":
+                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+            "Referer": detailOrigin + "/",
+            "Accept":
+                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+            "Accept-Language":
+                "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+        },
+        timeout: 6000,
+        maxRedirects: 5,
+        validateStatus: status =>
+            status >= 200 && status < 400
+    }
+);
+
+console.log(
+    "[PHIMHDCS] DETAIL HTTP RESPONSE:",
+    JSON.stringify({
+        title: candidate.title || "",
+        url: detailUrl,
+        status: response.status,
+        elapsedMs: Date.now() - detailAttemptStartedAt,
+        contentType:
+            response.headers?.["content-type"] || "",
+        contentLength:
+            String(response.data || "").length
+    })
+);
+
+                            html = String(response.data || "");
+                            successfulDetailUrl =
+                                response.request?.res?.responseUrl ||
+                                detailUrl;
+
+                            if (html.length > 500) {
+                                console.log(
+                                    "[PHIMHDCS] DETAIL ATTEMPT COMPLETE:",
+                                    JSON.stringify({
+                                        title: candidate.title || "",
+                                        requestedUrl: detailUrl,
+                                        resolvedUrl: successfulDetailUrl,
+                                        status: response.status,
+                                        htmlLength: html.length,
+                                        elapsedMs:
+                                            Date.now() - candidateStartedAt
+                                    })
+                                );
+
+                                break;
+                            }
+
+                            lastDetailError = new Error(
+                                "Detail response quá ngắn: " +
+                                html.length +
+                                " bytes"
+                            );
+
+                        } catch (detailError) {
+                            lastDetailError = detailError;
+
+                            console.error(
+                                "[PHIMHDCS] DETAIL ATTEMPT FAILED:",
+                                JSON.stringify({
+                                    title: candidate.title || "",
+                                    url: detailUrl,
+                                    status:
+                                        detailError?.response?.status || 0,
+                                    code: detailError?.code || "",
+                                    message:
+                                        detailError?.message ||
+                                        String(detailError),
+                                    elapsedMs:
+                                        Date.now() - candidateStartedAt
+                                })
+                            );
+                        }
+                    }
+
+                    if (!response || html.length <= 500) {
+                        throw lastDetailError ||
+                            new Error(
+                                "Không tải được trang Detail từ cả hai domain"
+                            );
+                    }
+
+                    console.log(
+                        "[PHIMHDCS] DETAIL REQUEST COMPLETE:",
+                        JSON.stringify({
+                            title: candidate.title || "",
+                            url: successfulDetailUrl,
+                            status: response.status,
+                            htmlLength: html.length,
+                            elapsedMs:
+                                Date.now() - candidateStartedAt
+                        })
+                    );
+
+                    const page =
+                        cheerio.load(html);
+
+                    const aliases = [];
+                    addAlias(candidate.title);
+
+                    function addAlias(value) {
+                        const clean =
+                            String(value || "")
+                                .replace(/\s+/g, " ")
+                                .trim();
+
+                        if (
+                            clean &&
+                            clean.length >= 3 &&
+                            !aliases.includes(clean)
+                        ) {
+                            aliases.push(clean);
+                        }
+                    }
+
+                    // Tiêu đề chính và tiêu đề gốc.
+                    page("h1, h2").each(function () {
+                        addAlias(page(this).text());
+                    });
+
+                    // Metadata tiêu đề.
+                    addAlias(
+                        page('meta[property="og:title"]')
+                            .attr("content")
+                    );
+
+                    addAlias(
+                        page("title").text()
+                    );
+
+                    // Từ khóa phim: tên tiếng Việt, tiếng Anh,
+                    // tên gốc và các tên phát hành khác.
+                    page('a[href*="/tu-khoa/"]').each(
+                        function () {
+                            addAlias(page(this).text());
+                        }
+                    );
+
+                    let detailYear = 0;
+
+                    // Ưu tiên năm xuất hiện trong tiêu đề gốc.
+                    page("h1, h2").each(function () {
+                        if (detailYear > 0) return;
+
+                        detailYear =
+                            extractYear(
+                                page(this).text()
+                            );
+                    });
+
+                    return {
+    candidate,
+    html,
+    aliases,
+    detailUrl: successfulDetailUrl,
+    year:
+        detailYear ||
+        candidate.year ||
+        0
+};
+
+                }))
+            );
+
+        for (
+            const result of candidateDetailResults
+        ) {
+
+            if (result.status !== "fulfilled") {
+                console.log(
+                    "[PHIMHDCS] CANDIDATE DETAIL FAILED:",
+                    JSON.stringify({
+                        status: result.reason?.response?.status || 0,
+                        code: result.reason?.code || "",
+                        message: result.reason?.message || String(result.reason)
+                    })
+                );
+
+                continue;
+            }
+
+            const detail =
+                result.value;
+
+            const candidate =
+                detail.candidate;
+
+            let titleScore = 0;
+            let matchedAlias = "";
+
+            for (
+                const alias of detail.aliases
             ) {
+                const aliasScore =
+                    getAliasMatchScore(alias);
 
-                score +=
-                    500;
+                if (
+                    aliasScore > titleScore
+                ) {
 
-            } else if (
-                target.includes(
-                    candidateTitle
-                ) &&
-                candidateTitle.length >= 4
-            ) {
+                    titleScore = aliasScore;
+                    matchedAlias = alias;
 
-                score +=
-                    400;
+                }
 
             }
 
-            // ------------------------------------------------
-            // YEAR
-            // ------------------------------------------------
+            // Chỉ chấp nhận ứng viên có tên phim hoặc bí danh
+            // thực sự khớp với tên được yêu cầu.
+            if (titleScore <= 0) {
 
-            if (
-                movieYear > 0
-            ) {
+                console.log(
+                    "[PHIMHDCS] CANDIDATE REJECTED — NO TITLE/ALIAS MATCH:",
+                    {
+                        title: candidate.title,
+                        aliases: detail.aliases.slice(0, 8),
+                        url: candidate.url
+                    }
+                );
+
+                continue;
+            }
+
+// ====================================================
+// [PHIMHDCS-SERIES-TYPE-GUARD]
+// Loại phim lẻ khi yêu cầu phim bộ.
+// Chỉ từ chối khi có dấu hiệu loại nội dung rõ ràng.
+// ====================================================
+
+if (streamType === "series") {
+    const candidateTypeText = [
+        candidate.title,
+        detail.title,
+        detail.name,
+        detail.type,
+        detail.category
+    ]
+        .filter(Boolean)
+        .join(" ")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d");
+
+    const explicitlyMovie = [
+        /\bmovie\b/i,
+        /\bthe movie\b/i,
+        /\bfilm\b/i,
+        /\bphim le\b/i,
+        /\bphim chieu rap\b/i
+    ].some(pattern => pattern.test(candidateTypeText));
+
+    if (explicitlyMovie) {
+        console.log(
+            "[PHIMHDCS] CANDIDATE REJECTED — MOVIE INSTEAD OF SERIES:",
+            JSON.stringify({
+                requestedType: streamType,
+                candidateTitle: candidate.title,
+                detailTitle: detail.title || detail.name || "",
+                candidateTypeText
+            })
+        );
+
+        continue;
+    }
+}
+
+// ====================================================
+// [PHIMHDCS-IDENTITY-GUARD-V2]
+// STRICT YEAR + INSTALLMENT VALIDATION
+// Ngăn chọn nhầm sequel / phần phim khác.
+// ====================================================
+
+function phimhdcsExtractInstallment(value) {
+    const detectedSeason =
+        movinaDetectSeasonNumber([value]);
+
+    if (detectedSeason > 0) {
+        return detectedSeason;
+    }
+
+    const normalized =
+        normalizeAliasTitle(value);
+
+    if (!normalized) return 0;
+
+    const namedPart = normalized.match(
+        /\b(?:part|pt|phan|season|mua|volume|vol|chapter|book)\s*(\d+)\b/i
+    );
+
+    if (namedPart) {
+        return Number(namedPart[1]) || 0;
+    }
+
+    // Phần phim ghi số ở cuối tên.
+    const numericSuffix = normalized.match(
+        /\b(\d+)$/
+    );
+
+    return numericSuffix
+        ? Number(numericSuffix[1]) || 0
+        : 0;
+}
+
+const requestedInstallments = [
+    ...new Set(
+        finalRequestedTitleVariants
+            .map(phimhdcsExtractInstallment)
+            .filter(value => value > 0)
+    )
+];
+
+const requestedSeasonForGuard =
+    streamType === "series"
+        ? Number(seasonNumber) || 0
+        : 0;
+
+const candidateSeasonForGuard =
+    movinaDetectSeasonNumber([
+        candidate?.title,
+        detail?.title,
+        detail?.name,
+        candidate?.url,
+        detail?.url
+    ]);
+
+const candidateInstallment =
+    candidateSeasonForGuard ||
+    phimhdcsExtractInstallment(candidate.title);
+
+const installmentMismatch =
+    requestedSeasonForGuard > 1
+        ? (
+            candidateInstallment > 0 &&
+            candidateInstallment !== requestedSeasonForGuard
+        )
+        : (
+            requestedInstallments.length > 0
+                ? (
+                    candidateInstallment !==
+                    requestedInstallments[0]
+                )
+                : candidateInstallment > 0
+        );
+
+if (installmentMismatch) {
+    console.log(
+        "[PHIMHDCS] CANDIDATE REJECTED — WRONG INSTALLMENT:",
+        JSON.stringify({
+            requestedTitle: movieName,
+            requestedSeason: requestedSeasonForGuard,
+            requestedInstallments,
+            candidateTitle: candidate.title,
+            candidateInstallment,
+            candidateSeasonForGuard,
+            url: candidate.url
+        })
+    );
+
+    continue;
+}
+
+// Năm phát hành là điều kiện loại trừ,
+// không chỉ là điểm cộng/trừ.
+if (
+    Number(movieYear) > 0 &&
+    Number(detail.year) > 0 &&
+    Math.abs(
+        Number(detail.year) -
+        Number(movieYear)
+    ) > 1 &&
+    !(
+        requestedSeasonForGuard > 1 &&
+        candidateSeasonForGuard === requestedSeasonForGuard
+    )
+) {
+    console.log(
+        "[PHIMHDCS] CANDIDATE REJECTED — WRONG YEAR:",
+        JSON.stringify({
+            requestedTitle: movieName,
+            requestedYear: movieYear,
+            candidateTitle: candidate.title,
+            candidateYear: detail.year,
+            url: candidate.url
+        })
+    );
+
+    continue;
+}
+
+console.log(
+    "[PHIMHDCS] CANDIDATE IDENTITY GUARD PASS:",
+    JSON.stringify({
+        requestedTitle: movieName,
+        requestedYear: movieYear,
+        candidateTitle: candidate.title,
+        candidateYear: detail.year,
+        installment: candidateInstallment
+    })
+);
+
+            let score =
+                titleScore;
+
+            // Năm chỉ dùng để phân biệt các phim cùng tên.
+            if (movieYear > 0 && detail.year > 0) {
 
                 if (
-                    candidate.year ===
-                    Number(
-                        movieYear
-                    )
+                    Number(detail.year) ===
+                    Number(movieYear)
                 ) {
 
-                    score +=
-                        5000;
+                    score += 5000;
 
-                } else if (
-                    candidate.year > 0
-                ) {
+                } else {
 
-                    score -=
-                        300;
+                    score -= 1000;
 
                 }
 
             }
 
             console.log(
-                "[PHIMHDCS] CANDIDATE:",
+                "[PHIMHDCS] CANDIDATE VERIFIED:",
                 {
-                    title:
-                        candidate.title,
-                    year:
-                        candidate.year,
-                    score:
-                        score,
-                    url:
-                        candidate.url
+                    title: candidate.title,
+                    matchedAlias,
+                    year: detail.year,
+                    score,
+                    url: candidate.url
                 }
             );
 
             if (
-                score >
-                selectedScore
+                score > selectedScore
             ) {
 
                 selectedScore =
                     score;
 
                 selectedMovie =
-                    candidate;
+    candidate;
+
+selectedDetailHtml =
+    detail.html;
+
+selectedDetailUrl =
+    detail.detailUrl ||
+    candidate.url;
 
             }
 
         }
 
-        if (
-            !selectedMovie
-        ) {
+        if (!selectedMovie) {
 
             console.log(
-                "[PHIMHDCS] NO MOVIE SELECTED"
+                "[PHIMHDCS] NO VERIFIED TITLE/ALIAS MATCH:",
+                {
+                    requestedTitle: movieName,
+                    requestedYear: movieYear,
+                    candidateCount: uniqueCandidates.length
+                }
             );
 
             addFallback();
 
             return streams;
+
         }
 
         console.log(
             "[PHIMHDCS] SELECTED MOVIE:",
             selectedMovie.title,
             "|",
-            selectedMovie.year,
+            selectedScore,
             "|",
             selectedMovie.url
         );
 
+// Đồng bộ domain theo trang Detail đã xác minh.
+// Giữ nguyên domain thực tế cho các URL episode.
+try {
+    const selectedOrigin =
+        new URL(selectedDetailUrl).origin;
+
+    if (
+        isPhimHDCSUrl(selectedOrigin + "/")
+    ) {
+        BASE_URL = selectedOrigin;
+    }
+} catch (e) {}
+
         // ====================================================
-        // 4. LOAD DETAIL PAGE
+        // 4. REUSE VERIFIED DETAIL PAGE
         // ====================================================
 
-        const detailRes =
-            await axios.get(
-                selectedMovie.url,
-                {
-                    headers: {
-                        "User-Agent":
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-                        "Referer":
-                            BASE_URL + "/"
-                    },
-                    timeout: 10000
-                }
+        if (!selectedDetailHtml) {
+
+            console.log(
+                "[PHIMHDCS] VERIFIED DETAIL HTML MISSING"
             );
+
+            addFallback();
+
+            return streams;
+
+        }
 
         const detailHtml =
-            String(
-                detailRes.data ||
-                ""
-            );
+            selectedDetailHtml;
 
         const parseDetail =
-            cheerio.load(
-                detailHtml
-            );
+            cheerio.load(detailHtml);
 
-        // ====================================================
+// ====================================================
 // 5. LẤY SERVER + EPISODE
 // ====================================================
 
@@ -37746,9 +44637,8 @@ parseDetail(
         }
 
         const episodeNumber =
-            extractEpisodeNumber(
-                name
-            );
+    extractEpisodeNumber(name) ||
+    extractEpisodeNumber(absoluteUrl);
 
         const serverName =
             detectServerName(
@@ -37815,20 +44705,10 @@ parseDetail(
         });
 
         console.log(
-            "[PHIMHDCS] EPISODE LINK:",
-            {
-                server:
-                    serverName,
-
-                name:
-                    name,
-
-                number:
-                    episodeNumber,
-
-                url:
-                    absoluteUrl
-            }
+            "[PHIMHDCS] EPISODE LINK ADDED:",
+            serverName,
+            "Episode:",
+            episodeNumber
         );
 
     }
@@ -37962,127 +44842,188 @@ console.log(
 // 6. CHỌN TẤT CẢ EPISODE THEO TỪNG SERVER
 // ====================================================
 
-const targetEpisode =
-    Number(
-        episodeNumber
-    ) || 1;
+let targetEpisode =
+    Number(episodeNumber) || 1;
 
 const selectedEpisodes = [];
 
-if (
-    streamType ===
-    "series"
-) {
+const selectedDetailTitle =
+    String(selectedDetailHtml || "");
 
-    for (
-        const server
-        of servers
-    ) {
+const selectedDetailSeason =
+    movinaDetectSeasonNumber([
+        selectedMovie?.title,
+        selectedMovie?.name,
+        selectedDetailUrl,
+        selectedDetailTitle.match(
+            /<title[^>]*>([\s\S]*?)<\/title>/i
+        )?.[1],
+        selectedDetailTitle.match(
+            /<h1[^>]*>([\s\S]*?)<\/h1>/i
+        )?.[1]
+    ]);
 
-        const found =
-            server.episodes.find(
-                function (
-                    episode
-                ) {
+console.log(
+    "[PHIMHDCS] SELECTED DETAIL SEASON:",
+    {
+        requestedSeason: Number(seasonNumber) || 0,
+        selectedDetailSeason,
+        selectedTitle: selectedMovie?.title || "",
+        selectedDetailUrl
+    }
+);
 
-                    return (
-                        Number(
-                            episode.number
-                        ) ===
-                        targetEpisode
-                    );
+if (streamType === "series") {
+    const requestedSeason =
+        Number(seasonNumber) || 0;
 
+    if (requestedSeason > 1) {
+        if (
+            selectedDetailSeason > 0 &&
+            selectedDetailSeason !== requestedSeason
+        ) {
+            console.warn(
+                "[PHIMHDCS] DETAIL SEASON MISMATCH — REFUSING:",
+                {
+                    requestedSeason,
+                    selectedDetailSeason,
+                    selectedTitle: selectedMovie?.title || "",
+                    selectedDetailUrl
                 }
             );
 
-        if (
-            found
+            addFallback();
+            return streams;
+        }
+
+        if (selectedDetailSeason === requestedSeason) {
+            console.log(
+                "[PHIMHDCS] EXPLICIT DETAIL SEASON — LOCAL EPISODE:",
+                {
+                    season: requestedSeason,
+                    episode: targetEpisode
+                }
+            );
+        } else if (
+            seasonContext?.verified === true &&
+            Number(seasonContext.globalEpisode) > 0
         ) {
+            console.log(
+                "[PHIMHDCS] VERIFIED GLOBAL EPISODE:",
+                JSON.stringify({
+                    season: requestedSeason,
+                    episode: targetEpisode,
+                    globalEpisode:
+                        seasonContext.globalEpisode,
+                    previousSeasonCounts:
+                        seasonContext.previousSeasonCounts
+                })
+            );
+        } else {
+            console.warn(
+                "[PHIMHDCS] GLOBAL EPISODE NOT VERIFIED — REFUSING WRONG EPISODE",
+                JSON.stringify({
+                    season: requestedSeason,
+                    episode: targetEpisode
+                })
+            );
 
+            addFallback();
+            return streams;
+        }
+    }
+
+    for (const server of servers) {
+        const serverSeason =
+            movinaDetectSeasonNumber([
+                server.name
+            ]);
+
+        // Nếu server ghi rõ mùa, chỉ nhận đúng mùa yêu cầu.
+        if (
+            serverSeason > 0 &&
+            serverSeason !== requestedSeason
+        ) {
+            console.log(
+                "[PHIMHDCS] SERVER SEASON MISMATCH:",
+                {
+                    server: server.name,
+                    serverSeason,
+                    requestedSeason
+                }
+            );
+
+            continue;
+        }
+
+        // Server ghi rõ mùa: dùng số tập trong mùa.
+        // Server không ghi mùa: dùng vị trí tập toàn series.
+        const explicitSeason =
+            serverSeason || selectedDetailSeason;
+
+        const expectedEpisode =
+            requestedSeason > 1 &&
+            explicitSeason === 0
+                ? Number(seasonContext.globalEpisode)
+                : targetEpisode;
+
+        const found =
+            server.episodes.find(
+                episode =>
+                    Number(episode.number) ===
+                    expectedEpisode
+            );
+
+        if (found) {
             selectedEpisodes.push({
-
-                server:
-                    server.name,
-
-                episode:
-                    found
-
+                server: server.name,
+                episode: found
             });
 
             console.log(
                 "[PHIMHDCS] SELECTED EPISODE:",
                 {
-                    server:
-                        server.name,
-
-                    name:
-                        found.name,
-
-                    url:
-                        found.url
+                    server: server.name,
+                    serverSeason,
+                    requestedSeason,
+                    requestedEpisode: targetEpisode,
+                    expectedEpisode,
+                    name: found.name,
+                    url: found.url
                 }
             );
-
         } else {
-
             console.log(
                 "[PHIMHDCS] EPISODE NOT FOUND ON SERVER:",
                 {
-                    server:
-                        server.name,
-
-                    target:
-                        targetEpisode
+                    server: server.name,
+                    serverSeason,
+                    requestedSeason,
+                    expectedEpisode
                 }
             );
-
         }
-
     }
-
 } else {
-
-    for (
-        const server
-        of servers
-    ) {
-
-        if (
-            server.episodes.length >
-            0
-        ) {
-
-            const found =
-                server.episodes[0];
+    for (const server of servers) {
+        if (server.episodes.length > 0) {
+            const found = server.episodes[0];
 
             selectedEpisodes.push({
-
-                server:
-                    server.name,
-
-                episode:
-                    found
-
+                server: server.name,
+                episode: found
             });
 
             console.log(
                 "[PHIMHDCS] SELECTED MOVIE SERVER:",
                 {
-                    server:
-                        server.name,
-
-                    name:
-                        found.name,
-
-                    url:
-                        found.url
+                    server: server.name,
+                    name: found.name,
+                    url: found.url
                 }
             );
-
         }
-
     }
-
 }
 
 if (
@@ -38104,101 +45045,425 @@ console.log(
     selectedEpisodes.length
 );
 
-// ====================================================
-// 7. LOAD TẤT CẢ EPISODE PAGE — PARALLEL
-//
-// - Tải đồng thời các server của tập đã chọn.
-// - Giữ thứ tự kết quả theo selectedEpisodes.
-// - Một server lỗi không làm mất server khác.
-// - Giữ nguyên cấu trúc episodePages cho bước giải mã.
-// ====================================================
 
-const episodePageResults = await Promise.allSettled(
-    selectedEpisodes.map(async (selected) => {
-        const episodeUrl = selected?.episode?.url;
+ // ====================================================
+ // [PHIMHDCS-EPISODE-LOAD-V11]
+ // DETAIL-ORIGIN FIRST
+ // SAME AXIOS HEADERS AS VERIFIED DETAIL REQUEST
+ // ====================================================
 
-        if (!episodeUrl) {
-            throw new Error("Missing episode URL");
-        }
+const PHIMHDCS_V11_TIMEOUT = 6000;
+const PHIMHDCS_V11_TOTAL_BUDGET = 8000;
+
+const episodePageSettled =
+    new Array(selectedEpisodes.length);
+
+const episodePageTasks =
+    selectedEpisodes.map(
+        (selected, index) =>
+            (async () => {
+
+        const episodeUrl =
+            String(
+                selected?.episode?.url || ""
+            ).trim();
 
         const startedAt = Date.now();
+const deadlineAt =
+    startedAt + PHIMHDCS_V11_TOTAL_BUDGET;
 
-        const episodeRes = await axios.get(
-            episodeUrl,
-            {
-                headers: {
-                    "User-Agent":
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+const requestId =
+    "PHIMHDCS-V11-" +
+    startedAt +
+    "-" +
+    index;
 
-                    "Referer": selectedMovie.url
-                },
+        if (!episodeUrl) {
+            return {
+                status: "rejected",
+                reason: new Error("Missing episode URL")
+            };
+        }
 
-                // Giới hạn riêng cho từng server.
-                timeout: 7000
-            }
-        );
+        let originalUrl;
 
-        const episodeHtml = String(
-            episodeRes.data || ""
+        try {
+            originalUrl = new URL(episodeUrl);
+        } catch (error) {
+            return {
+                status: "rejected",
+                reason: new Error("Invalid episode URL")
+            };
+        }
+
+        // Ưu tiên domain đã tải Detail thành công.
+        let preferredOrigin = "";
+
+        const preferredCandidates = [
+            selectedDetailUrl,
+            selectedMovie?.url,
+            episodeUrl
+        ];
+
+        for (const value of preferredCandidates) {
+            try {
+                const parsed = new URL(value);
+
+                if (isPhimHDCSUrl(parsed.origin)) {
+                    preferredOrigin = parsed.origin;
+                    break;
+                }
+            } catch (error) {}
+        }
+
+        // Domain Detail trước, domain episode tiếp theo,
+        // cuối cùng mới thử các domain dự phòng.
+        const candidateOrigins = [
+            preferredOrigin,
+            originalUrl.origin,
+            ...PHIMHDCS_DOMAINS
+        ].filter(
+            (origin, index, list) =>
+                origin &&
+                list.indexOf(origin) === index
         );
 
         console.log(
-            "[PHIMHDCS] EPISODE PAGE COMPLETE:",
+            "[PHIMHDCS V11] EPISODE START:",
             {
+                requestId,
                 server: selected.server,
-                status: episodeRes.status,
-                elapsedMs: Date.now() - startedAt,
-                htmlLength: episodeHtml.length
+                episodeUrl,
+                preferredOrigin,
+                candidateOrigins
             }
         );
 
-        return {
-            server: selected.server,
-            episode: selected.episode,
-            url: episodeUrl,
-            html: episodeHtml
+        let winningPage = null;
+        let lastError = null;
+
+        
+for (const candidateOrigin of candidateOrigins) {
+
+    const remainingBudget =
+        deadlineAt - Date.now();
+
+    if (remainingBudget <= 0) {
+        console.warn(
+            "[PHIMHDCS V11] TOTAL TIME BUDGET EXHAUSTED:",
+            {
+                requestId,
+                server: selected.server,
+                elapsedMs: Date.now() - startedAt
+            }
+        );
+        break;
+    }
+
+    const requestUrl =
+
+                new URL(
+                    originalUrl.pathname +
+                    originalUrl.search +
+                    originalUrl.hash,
+                    candidateOrigin
+                ).href;
+
+            // Giống chính xác cấu hình Referer của Detail.
+            const referer =
+                candidateOrigin + "/";
+
+            const hostStartedAt =
+                Date.now();
+
+            console.log(
+                "[PHIMHDCS V11] REQUEST:",
+                {
+                    requestId,
+                    server: selected.server,
+                    origin: candidateOrigin,
+                    url: requestUrl,
+                    referer,
+                    timeout: PHIMHDCS_V11_TIMEOUT
+                }
+            );
+
+            try {
+
+                const response =
+                    await axios.get(
+                        requestUrl,
+                        {
+                            headers: {
+                                "User-Agent":
+                                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+
+                                "Referer":
+                                    referer,
+
+                                "Accept":
+                                    "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+
+                                "Accept-Language":
+                                    "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+                            },
+
+                            timeout:
+    Math.max(
+        1,
+        Math.min(
+            PHIMHDCS_V11_TIMEOUT,
+            deadlineAt - Date.now()
+        )
+    ),
+
+                            maxRedirects: 5,
+
+                            validateStatus: status =>
+                                status >= 200 &&
+                                status < 400
+                        }
+                    );
+
+                const html =
+                    Buffer.isBuffer(response.data)
+                        ? response.data.toString("utf8")
+                        : String(response.data || "");
+
+                const finalUrl =
+                    response.request?.res?.responseUrl ||
+                    requestUrl;
+
+                console.log(
+                    "[PHIMHDCS V11] RESPONSE:",
+                    {
+                        requestId,
+                        server: selected.server,
+                        origin: candidateOrigin,
+                        status: response.status,
+                        htmlLength: html.length,
+                        finalUrl,
+                        elapsedMs:
+                            Date.now() - hostStartedAt
+                    }
+                );
+
+                if (html.length < 5000) {
+                    throw new Error(
+                        "Episode HTML too short: " +
+                        html.length
+                    );
+                }
+
+                winningPage = {
+                    server:
+                        selected.server,
+
+                    episode:
+                        selected.episode,
+
+                    url:
+                        finalUrl,
+
+                    html,
+
+                    status:
+                        response.status,
+
+                    host:
+                        candidateOrigin
+                };
+
+                console.log(
+                    "[PHIMHDCS V11] HOST SUCCESS:",
+                    {
+                        requestId,
+                        server: selected.server,
+                        host: candidateOrigin,
+                        htmlLength: html.length,
+                        elapsedMs:
+                            Date.now() - hostStartedAt
+                    }
+                );
+
+                break;
+
+            } catch (error) {
+
+                lastError = error;
+
+                console.warn(
+                    "[PHIMHDCS V11] HOST FAILED:",
+                    {
+                        requestId,
+                        server: selected.server,
+                        host: candidateOrigin,
+                        status:
+                            error?.response?.status || 0,
+                        code:
+                            error?.code || "",
+                        message:
+                            error?.message ||
+                            String(error),
+                        elapsedMs:
+                            Date.now() - hostStartedAt
+                    }
+                );
+            }
+        }
+
+        if (winningPage) {
+
+            console.log(
+                "[PHIMHDCS V11] EPISODE SUCCESS:",
+                {
+                    requestId,
+                    server: selected.server,
+                    host: winningPage.host,
+                    htmlLength: winningPage.html.length,
+                    elapsedMs:
+                        Date.now() - startedAt
+                }
+            );
+
+            return {
+                status: "fulfilled",
+                value: winningPage
+            };
+        }
+
+        console.error(
+            "[PHIMHDCS V11] EPISODE FAILED:",
+            {
+                requestId,
+                server: selected.server,
+                episodeUrl,
+                message:
+                    lastError?.message ||
+                    "All episode origins failed",
+                elapsedMs:
+                    Date.now() - startedAt
+            }
+        );        return {
+            status: "rejected",
+            reason:
+                lastError ||
+                new Error("All episode origins failed")
         };
-    })
+    })().then(
+        result => {
+            episodePageSettled[index] = result;
+            return result;
+        },
+        error => {
+            const result = {
+                status: "rejected",
+                reason: error
+            };
+
+            episodePageSettled[index] = result;
+            return result;
+        }
+    )
 );
 
-// Promise.allSettled giữ thứ tự các phần tử giống selectedEpisodes.
+
+const episodePageWaitStartedAt = Date.now();
+
+// Mỗi request đã có deadline riêng tối đa 8 giây.
+// Chờ các request kết thúc để không bỏ mất trang tải chậm.
+const episodePageResults =
+    await Promise.all(episodePageTasks);
+
+console.log(
+    "[PHIMHDCS V11] EPISODE PAGE WAIT FINISHED:",
+    {
+        total: selectedEpisodes.length,
+
+        completed:
+            episodePageResults.length,
+
+        fulfilled:
+            episodePageResults.filter(
+                result =>
+                    result.status === "fulfilled"
+            ).length,
+
+        rejected:
+            episodePageResults.filter(
+                result =>
+                    result.status === "rejected"
+            ).length,
+
+        elapsedMs:
+            Date.now() - episodePageWaitStartedAt
+    }
+);
+
+console.log(
+    "[PHIMHDCS V11] ALL EPISODES COMPLETE:",
+    {
+        fulfilled:
+            episodePageResults.filter(
+                result =>
+                    result.status === "fulfilled"
+            ).length,
+
+        rejected:
+            episodePageResults.filter(
+                result =>
+                    result.status === "rejected"
+            ).length,
+
+        total:
+            episodePageResults.length
+    }
+);
+
+
+// ====================================================
+// COLLECT RESULTS
+// ====================================================
+
 const episodePages = [];
 
 episodePageResults.forEach((result, index) => {
+
     if (result.status === "fulfilled") {
         episodePages.push(result.value);
         return;
     }
 
-    const selected = selectedEpisodes[index];
+    const selected =
+        selectedEpisodes[index];
 
     console.warn(
-        "[PHIMHDCS] EPISODE LOAD ERROR:",
+        "[PHIMHDCS] EPISODE LOAD FAILED:",
         {
             server: selected?.server || "Unknown",
             url: selected?.episode?.url || "",
-            error:
+            message:
                 result.reason?.message ||
                 String(result.reason || "Unknown error")
         }
     );
+
 });
 
 console.log(
     "[PHIMHDCS] LOADED EPISODE PAGES:",
-    episodePages.length,
-    "/",
-    selectedEpisodes.length
+    {
+        loaded: episodePages.length,
+        selected: selectedEpisodes.length,
+        servers: episodePages.map(page => ({
+            server: page.server,
+            url: page.url,
+            htmlLength: page.html.length
+        }))
+    }
 );
 
-console.log(
-    "[PHIMHDCS] LOADED EPISODE PAGES:",
-    episodePages.length
-);
-
-if (
-    episodePages.length === 0
-) {
+if (episodePages.length === 0) {
 
     console.log(
         "[PHIMHDCS] NO EPISODE PAGE LOADED"
@@ -38209,7 +45474,7 @@ if (
     return streams;
 }
 
-        // ====================================================
+// ====================================================
 // 8. DIRECT M3U8 / MP4 TRONG HTML
 // ====================================================
 
@@ -38756,20 +46021,73 @@ for (
         )
     ) {
 
-        const decoded =
+        let decoded =
             decodeKey(
                 serverKey
             );
 
         if (
-            !decoded ||
-            !decoded.startsWith(
-                "http"
-            )
+            typeof decoded === "string"
         ) {
+            decoded = decoded
+                .replace(/\\u0026/gi, "&")
+                .replace(/\\u003d/gi, "=")
+                .replace(/\\\//g, "/")
+                .replace(/&amp;/gi, "&")
+                .trim();
+        }
+
+        // Một số payload có thể chứa cấu hình hoặc
+        // JSON bao quanh URL thay vì bắt đầu bằng http.
+        if (
+            decoded &&
+            !/^https?:\/\//i.test(decoded)
+        ) {
+            const embeddedUrlMatch =
+                decoded.match(
+                    /https?:\/\/[^\s"'<>\\]+/i
+                );
+
+            if (embeddedUrlMatch) {
+                decoded = embeddedUrlMatch[0];
+            }
+        }
+
+        // Thử giải mã URL nếu payload chứa URL dạng percent-encoded.
+        if (
+            decoded &&
+            !/^https?:\/\//i.test(decoded) &&
+            /https?%3a%2f%2f/i.test(decoded)
+        ) {
+            try {
+                const decodedPayload =
+                    decodeURIComponent(decoded);
+
+                const encodedUrlMatch =
+                    decodedPayload.match(
+                        /https?:\/\/[^\s"'<>\\]+/i
+                    );
+
+                if (encodedUrlMatch) {
+                    decoded = encodedUrlMatch[0];
+                }
+            } catch (urlDecodeError) {}
+        }
+
+        if (
+            !decoded ||
+            !/^https?:\/\//i.test(decoded)
+        ) {
+            console.log(
+                "[PHIMHDCS] SKIP NON-URL PAYLOAD:",
+                {
+                    server: data?.server,
+                    key: serverKey,
+                    preview: String(decoded || "").slice(0, 180)
+                }
+            );
 
             continue;
-
         }
 
         const cleanUrl =
@@ -38788,42 +46106,96 @@ for (
 
         }
 
-        if (
-            cleanUrl.includes(
-                "tiktok"
-            )
-        ) {
+        // [PHIMHDCS-FHDC-001]
+        // Không loại URL TikTok của FHDC.
+        // Giữ URL để chuyển sang bước nhận diện FHDC.
 
+        const isFhdcTikTok =
+            /(?:^|[./])tiktok\.phimhdc\./i.test(
+                new URL(cleanUrl).hostname
+            ) ||
+            cleanUrl.includes("tiktok.phimhdc");
+
+        if (isFhdcTikTok) {
             console.log(
-                "[PHIMHDCS] SKIP TIKTOK:",
+                "[PHIMHDCS][FHDC] TIKTOK URL PRESERVED:",
                 cleanUrl
             );
-
-            continue;
-
         }
 
         seenServerUrls.add(
             cleanUrl
         );
+       
 
-        const isDirect =
-            /\.m3u8(?:[?#]|$)/i.test(
-                cleanUrl
-            ) ||
-            /\.mp4(?:[?#]|$)/i.test(
-                cleanUrl
-            );
 
-        decodedServers.push({
 
-            url:
-                cleanUrl,
+// [PHIMHDCS] CLASSIFY HDC PLAYER URL
+// Nhận diện riêng HDC và FHDC TikTok.
 
-            isDirect:
-                isDirect
+let isHdcPlayer = false;
+let isFhdcTikTokServer = false;
 
-        });
+try {
+    const parsedServerUrl = new URL(cleanUrl);
+
+    const serverHost =
+        parsedServerUrl.hostname.toLowerCase();
+
+    const serverPath =
+        parsedServerUrl.pathname.toLowerCase();
+
+    const isHdcHost =
+        serverHost === "streamxemphimhd.site" ||
+        serverHost.endsWith(".streamxemphimhd.site");
+
+    const isHdcPlayerPath =
+        /^\/(?:m3|video|embed|hls)(?:\/|$)/i.test(
+            serverPath
+        );
+
+    const isDirectFile =
+        /\.(?:m3u8|mp4)(?:$|\/)/i.test(serverPath);
+
+    isHdcPlayer =
+        isHdcHost &&
+        isHdcPlayerPath &&
+        !isDirectFile;
+
+    isFhdcTikTokServer =
+        /(?:^|\.)tiktok\.phimhdc\./i.test(serverHost);
+
+} catch (serverUrlError) {
+    console.log(
+        "[PHIMHDCS] SERVER URL PARSE ERROR:",
+        serverUrlError.message
+    );
+}
+
+const isDirect =
+    /\.(?:m3u8|mp4)(?:[?#]|$)/i.test(cleanUrl);
+
+decodedServers.push({
+    url: cleanUrl,
+    isDirect,
+    isHdcPlayer,
+    isFhdcTikTok: isFhdcTikTokServer
+});
+
+console.log(
+    "[PHIMHDCS] SERVER CLASSIFICATION:",
+    {
+        server: data?.server,
+        url: cleanUrl,
+        type: isFhdcTikTokServer
+            ? "FHDC_TIKTOK"
+            : isHdcPlayer
+                ? "HDC_PLAYER"
+                : isDirect
+                    ? "DIRECT"
+                    : "EMBED"
+    }
+);
 
         console.log(
             "[PHIMHDCS] DECODED SERVER:",
@@ -38872,7 +46244,161 @@ for (
                 "PhimHDCS"
             ).trim();
 
-        if (
+        
+if (server.isFhdcTikTok) {
+
+    const fhdcPlayerUrl =
+        "https://my-strem-addon.vercel.app/phimhdcs/fhdc/master?url=" +
+        encodeURIComponent(server.url) +
+        "&referer=" +
+        encodeURIComponent(data.url || "");
+
+    console.log(
+        "[PHIMHDCS][FHDC] ADD RESOLVER STREAM:",
+        {
+            server: languageName,
+            number: serverNumber,
+            playerUrl: server.url,
+            proxyUrl: fhdcPlayerUrl
+        }
+    );
+
+    streams.push({
+        name:
+            "📺 [PhimHDCS] " +
+            languageName +
+            " - FHDC Direct " +
+            serverNumber,
+
+        title:
+            movieName +
+            " - " +
+            languageName +
+            " - FHDC",
+
+        url: fhdcPlayerUrl,
+
+        behaviorHints: {
+            bingeGroup:
+                "phimhdcs-fhdc-" +
+                serverNumber
+        }
+    });
+
+} else if (server.isHdcPlayer) {
+
+
+            console.log(
+                "[PHIMHDCS][HDC-PLAYER] RESOLVE START:",
+                {
+                    server: languageName,
+                    number: serverNumber
+                }
+            );
+            
+const hdcResult =
+    await phimhdcsResolveHdcPlayer(
+        server.url,
+        data.url
+    );
+
+            if (
+                hdcResult &&
+                hdcResult.success &&
+                hdcResult.url
+            ) {
+
+                console.log(
+                    "[PHIMHDCS][HDC-PLAYER] RESOLVE SUCCESS:",
+                    {
+                        server: languageName,
+                        number: serverNumber,
+                        url: hdcResult.url
+                    }
+                );
+
+                streams.push({
+
+                    name:
+                        "📺 [PhimHDCS] " +
+                        languageName +
+                        " - HDC Direct " +
+                        serverNumber,
+
+                    title:
+                        movieName +
+                        " - " +
+                        languageName +
+                        " - HDC Direct",
+
+                    url:
+                        hdcResult.url,
+
+                    behaviorHints: {
+
+                        bingeGroup:
+                            "phimhdcs-hdc-" +
+                            serverNumber,
+
+                        proxyHeaders: {
+                            request: {
+                                "Referer":
+                                    hdcResult.referer ||
+                                    server.url,
+
+                                "User-Agent":
+                                    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Mobile Safari/537.36"
+                            }
+                        }
+
+                    }
+
+                });
+
+            } else {
+
+                console.log(
+                    "[PHIMHDCS][HDC-PLAYER] RESOLVE FAILED - KEEP PLAYER FALLBACK:",
+                    hdcResult?.error || "Unknown error"
+                );
+
+                streams.push({
+
+                    name:
+                        "▶️ [PhimHDCS] " +
+                        languageName +
+                        " - Player Fallback " +
+                        serverNumber,
+
+                    title:
+                        movieName +
+                        " - " +
+                        languageName +
+                        " - Player",
+
+                    externalUrl:
+                        server.url,
+
+                    widgetPlayer:
+                        server.url,
+
+                    widgetPlayerStates: [
+                        "replaceplayer"
+                    ],
+
+                    behaviorHints: {
+
+                        bingeGroup:
+                            "phimhdcs-hdc-" +
+                            serverNumber
+
+                    }
+
+                });
+
+            }
+
+        } else if (
             server.isDirect
         ) {
 
@@ -38916,60 +46442,153 @@ for (
                     bingeGroup:
                         "phimhdcs-" +
                         serverNumber
-
                 }
 
             });
 
         } else {
 
-            console.log(
-                "[PHIMHDCS] ADD SERVER:",
-                {
-                    language:
-                        languageName,
+            const embedUrl =
+                server.url;
 
-                    number:
+            let isStreamC = false;
+
+            let streamCPlayerUrl = null;
+
+            try {
+
+                const parsedEmbedUrl =
+                    new URL(embedUrl);
+
+const embedHost =
+    parsedEmbedUrl.hostname.toLowerCase();
+
+const embedPath =
+    parsedEmbedUrl.pathname.toLowerCase();
+
+const isStreamCHost =
+    embedHost === "streamc.xyz" ||
+    embedHost.endsWith(".streamc.xyz");
+
+// NC share là trang player, không phải URL video trực tiếp.
+const isNcSharePlayer =
+    embedHost === "vip.opstream16.com" &&
+    /^\/share(?:\/|$)/i.test(embedPath);
+
+isStreamC =
+    parsedEmbedUrl.protocol === "https:" &&
+    (
+        isStreamCHost ||
+        isNcSharePlayer
+    );
+
+if (isStreamC) {
+    streamCPlayerUrl =
+        "https://my-strem-addon.vercel.app/phimhdcs-player?url=" +
+        encodeURIComponent(parsedEmbedUrl.href);
+}
+
+            } catch (embedUrlError) {
+
+                console.log(
+                    "[PHIMHDCS] EMBED URL INVALID:",
+                    embedUrlError.message
+                );
+
+            }
+
+            if (isStreamC) {
+
+                // STREAMC: chỉ giữ Player cũ làm luồng dự phòng.
+
+                console.log(
+                    "[PHIMHDCS] ADD STREAMC FALLBACK:",
+                    {
+                        language: languageName,
+                        number: serverNumber,
+                        url: embedUrl
+                    }
+                );
+
+                streams.push({
+
+                    name:
+                        "🛟 [PhimHDCS] " +
+                        languageName +
+                        " - StreamC dự phòng " +
                         serverNumber,
 
-                    type:
-                        "EMBED",
+                    title:
+                        movieName +
+                        " - " +
+                        languageName +
+                        " - StreamC Player",
 
-                    url:
-                        server.url
-                }
-            );
+                    externalUrl:
+                        streamCPlayerUrl,
 
-            streams.push({
+                    widgetPlayer:
+                        streamCPlayerUrl,
 
-                name:
-                    "▶️ [PhimHDCS] " +
-                    languageName +
-                    " - Server " +
-                    serverNumber,
+                    widgetPlayerStates: [
+                        "replaceplayer"
+                    ],
 
-                title:
-                    movieName +
-                    " - " +
-                    languageName +
-                    " - Server " +
-                    serverNumber,
+                    behaviorHints: {
 
-                externalUrl:
-                    server.url,
+                        bingeGroup:
+                            "phimhdcs-streamc-" +
+                            serverNumber
 
-                behaviorHints: {
+                    }
 
-                    bingeGroup:
-                        "phimhdcs-" +
-                        serverNumber
+                });
 
-                }
+            } else {
 
-            });
+                // NC: mở trực tiếp URL đã được bóc khỏi player.php.
+                // Không tạo PhimHDCS Client mới.
+                // Không bọc qua Vercel.
+
+                console.log(
+                    "[PHIMHDCS] ADD NC EMBED DIRECT:",
+                    {
+                        language: languageName,
+                        number: serverNumber,
+                        url: embedUrl
+                    }
+                );
+
+                streams.push({
+
+                    name:
+                        "▶️ [PhimHDCS] " +
+                        languageName +
+                        " - NC Direct " +
+                        serverNumber,
+
+                    title:
+                        movieName +
+                        " - " +
+                        languageName +
+                        " - NC",
+
+                    externalUrl:
+                        embedUrl,
+
+                    behaviorHints: {
+
+                        bingeGroup:
+                            "phimhdcs-nc-" +
+                            serverNumber
+
+                    }
+
+                });
+
+            }
 
         }
-
     }
 
 }
@@ -39032,29 +46651,35 @@ for (
                     episodeUrl
                 ) {
 
-                    streams.push({
+                   streams.push({
 
-                        name:
-                            "▶️ [PhimHDCS] Player",
+    name:
+        "▶️ [PhimHDCS] Player",
 
-                        title:
-                            streamType ===
-                            "series"
-                                ? "Tập " +
-                                  String(
-                                      targetEpisode
-                                  ).padStart(
-                                      2,
-                                      "0"
-                                  ) +
-                                  " - PhimHDCS"
-                                : "PhimHDCS",
+    title:
+        streamType ===
+        "series"
+            ? "Tập " +
+              String(
+                  targetEpisode
+              ).padStart(
+                  2,
+                  "0"
+              ) +
+              " - PhimHDCS"
+            : "PhimHDCS",
 
-                        externalUrl:
-                            embedUrl
+    externalUrl:
+        embedUrl,
 
-                    });
+    widgetPlayer:
+        embedUrl,
 
+    widgetPlayerStates: [
+        "replaceplayer"
+    ]
+
+});
                 }
 
             }
@@ -39076,6 +46701,60 @@ for (
             addFallback();
 
         }
+
+        console.log(
+            "[PHIMHDCS] FINAL DIAGNOSTIC SUMMARY:",
+            JSON.stringify({
+                movie: movieName,
+                year: movieYear,
+                episode: targetEpisode,
+
+                selectedEpisodes:
+                    selectedEpisodes.map(item => ({
+                        language: item.server,
+                        episode: item.episode?.number,
+                        url: item.episode?.url
+                    })),
+
+                loadedPages:
+                    episodePages.map(page => ({
+                        language: page.server,
+                        htmlLength: page.html?.length || 0,
+                        url: page.url
+                    })),
+
+                decodedPayloads:
+                    episodeData.map(data => ({
+                        language: data.server,
+                        saltFound: Boolean(data.saltString),
+                        saltLength: data.saltString?.length || 0,
+                        oxDataFound: Boolean(data.oxData),
+                        oxDataKeys:
+                            data.oxData &&
+                            typeof data.oxData === "object"
+                                ? Object.keys(data.oxData)
+                                : [],
+                        oxDataKeyCount:
+                            data.oxData &&
+                            typeof data.oxData === "object"
+                                ? Object.keys(data.oxData).length
+                                : 0
+                    })),
+
+                finalStreams:
+                    streams.map((stream, index) => ({
+                        index: index + 1,
+                        name: stream.name,
+                        title: stream.title,
+                        direct: Boolean(stream.url),
+                        external: Boolean(stream.externalUrl),
+                        widget: Boolean(stream.widgetPlayer),
+                        url: stream.url || stream.externalUrl || ""
+                    })),
+
+                totalStreams: streams.length
+            }, null, 2)
+        );
 
         console.log(
             "[PHIMHDCS] FINAL STREAMS:",
@@ -40362,6 +48041,135 @@ function rewriteNguonCPlaylist(
 
 builder.defineStreamHandler(async (args) => {
 
+    const movinaStreamStartedAt = Date.now();
+
+    console.log(
+        "[MOVINA LATENCY] STREAM REQUEST START"
+    );
+
+    // -----------------------------------------------------------------
+    // [CẬP NHẬT GOOGLE DORKING] - NHÁNH TỰ ĐỘNG TÌM KIẾM BẰNG GOOGLE (CHÍNH XÁC 100%)
+    // -----------------------------------------------------------------
+   if (false && (args.type === "movie" || args.type === "series")) {
+        const MAIN_URL = "https://animesub.site";
+        const fakeVietnameseIP = "115.79.139.142"; 
+        const commonHeaders = {
+            "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36",
+            "Origin": MAIN_URL, 
+            "Referer": MAIN_URL + "/",
+            "X-Forwarded-For": fakeVietnameseIP, "X-Real-IP": fakeVietnameseIP, "Client-IP": fakeVietnameseIP
+        };
+
+        let requestOptions = { headers: commonHeaders, timeout: 8000 };
+        const freeProxyUrl = await getFreeVietnameseProxy();
+        if (freeProxyUrl) {
+            requestOptions.httpsAgent = new HttpsProxyAgent(freeProxyUrl);
+            requestOptions.proxy = false;
+        }
+
+        try {
+            // 1. LẤY TÊN PHIM CHUẨN TỪ CINEMETA
+            const idParts = args.id.split(":");
+            const imdbId = idParts[0];
+            const episode = idParts[2] ? parseInt(idParts[2], 10) : 1;
+
+            const metaRes = await axios.get(`https://stremio.com{args.type}/${imdbId}.json`, { timeout: 4000 });
+            if (!metaRes.data || !metaRes.data.meta) return { streams: [] };
+            
+            // Lấy tên phim và cắt bỏ các ký tự đặc biệt gây nhiễu Google
+            let movieTitle = metaRes.data.meta.name.replace(/[^a-zA-Z0-9 ]/g, '').trim();
+
+            // 2. SỬ DỤNG GOOGLE ĐỂ TÌM LINK PHIM TRÊN TRANG ANIMESUB
+            // Cú pháp tìm kiếm: site:animesub.site + Tên Phim
+            const googleSearchUrl = `https://google.com{encodeURIComponent(movieTitle)}`;
+            
+            // Gọi request lên Google (Không dùng proxy Việt Nam đoạn này để đạt tốc độ cao nhất từ server Vercel)
+            const googleResponse = await axios.get(googleSearchUrl, {
+                headers: { "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36" },
+                timeout: 5000
+            });
+            const googleHtml = googleResponse.data;
+
+            let movieSlug = null;
+
+            // Dùng Regex quét kết quả trả về của Google để bóc tách đường dẫn /phim/ chuẩn xác
+            const googleSlugMatch = googleHtml.match(/animesub\.site\/phim\/([^"&/]+)/i);
+            if (googleSlugMatch && googleSlugMatch[1]) {
+                movieSlug = googleSlugMatch[1];
+            }
+
+            if (!movieSlug) {
+                throw new Error("Google không tìm thấy link bộ phim này trên hệ thống Animesub.");
+            }
+
+            // 3. ĐỊNH HƯỚNG URL XEM PHIM THEO TẬP VÀ CHÈN PROXY VIỆT NAM MIỄN PHÍ
+            let watchUrl = args.type === "movie"
+                ? `${MAIN_URL}/xem-phim/${movieSlug}/full.html`
+                : `${MAIN_URL}/xem-phim/${movieSlug}/tap-${episode}.html`;
+
+            // Từ bước này bắt đầu gọi vào trang phim lậu, kích hoạt hệ thống mạng đi qua Proxy Việt Nam
+            const watchPageResponse = await axios.get(watchUrl, requestOptions);
+            const watchHtml = watchPageResponse.data;
+
+            const iframeMatch = watchHtml.match(/<iframe[^>]+src="([^"]+)"/i) || watchHtml.match(/data-embed="([^"]+)"/i);
+            if (!iframeMatch) throw new Error("Không tìm thấy iframe phát video của tập phim.");
+
+            let embedUrl = iframeMatch[1];
+            if (embedUrl.startsWith("//")) embedUrl = `https:${embedUrl}`;
+
+            const playerResponse = await axios.get(embedUrl, requestOptions);
+            const playerHtml = playerResponse.data;
+            const streams = [];
+
+            // 4. GIẢI MÃ BẺ KHÓA TRÌNH PHÁT VIDEO (HYDRAX & SSPLAY)
+            if (embedUrl.includes("hydrax") || playerHtml.includes("atoken") || playerHtml.includes("slug")) {
+                const sizeMatch = playerHtml.match(/size\s*=\s*"([^"]+)"|size\s*=\s*(\d+)/);
+                const md5IdMatch = playerHtml.match(/md5Id\s*=\s*"([^"]+)"|id\s*=\s*(\d+)/); 
+                if (sizeMatch && md5IdMatch) {
+                    const size = parseInt(sizeMatch[1] || sizeMatch[2], 10);
+                    const md5Id = md5IdMatch[1] || md5IdMatch[2];
+                    const generatedToken = generateHydraxToken(0, size, md5Id, 0, 2097152);
+                    if (generatedToken) {
+                        streams.push({
+                            title: `MOVINA (Animesub) - Hydrax [Tập ${episode}]`,
+                            url: `https://abysscdn.com{size}/${generatedToken}`,
+                            behaviorHints: { requestHeaders: { "User-Agent": commonHeaders["User-Agent"], "Referer": "https://abysscdn.com" } }
+                        });
+                    }
+                }
+            }
+
+            const packerRegex = /eval\(function\(p,a,c,k,e,d\)\{.*?\}\('([^']*)',(\d+),(\d+),'([^']*)'\.split\('\|'\)\)\)/s;
+            const ssplayMatch = playerHtml.match(packerRegex);
+            if (ssplayMatch) {
+                const p = ssplayMatch[1];
+                const a = parseInt(ssplayMatch[2], 10);
+                const c = parseInt(ssplayMatch[3], 10);
+                const k = ssplayMatch[4].split("|");
+
+                const decodedJs = unpackPacker(p, a, c, k);
+                const fileMatch = decodedJs.match(/"file"\s*:\s*"([^"]+\.m3u8)"/);
+                if (fileMatch && fileMatch[1]) {
+                    let directLink = fileMatch[1];
+                    if (directLink.startsWith("/")) directLink = `${new URL(embedUrl).origin}${directLink}`;
+                    streams.push({
+                        title: `MOVINA (Animesub) - SSPlay [Tập ${episode}] (HLS)`,
+                        url: directLink,
+                        behaviorHints: { requestHeaders: { "User-Agent": commonHeaders["User-Agent"], "Referer": embedUrl } }
+                    });
+                }
+            }
+
+            if (streams.length > 0) {
+                return { streams: streams };
+            }
+
+        } catch (error) {
+            console.error("Bỏ qua nguồn Animesub do lỗi:", error.message);
+        }
+    }
+    // -----------------------------------------------------------------
+
     console.log(
         "========== STREAM REQUEST =========="
     );
@@ -41449,17 +49257,25 @@ const kkphimPromise = (async () => {
             })
         );
 
-        return await fetchKKPhim(
-            movieName,
-            movieYear,
-            seasonNumber,
-            episodeNumber,
-            streamType,
-            rawId.startsWith("tt")
-                ? rawId.split(":")[0]
-                : "",
-            kkphimTitleVariants
-        );
+        const kkphimSeasonContext =
+    movinaBuildKKPhimSeasonContext(
+        resolvedMetadata,
+        seasonNumber,
+        episodeNumber
+    );
+
+return await fetchKKPhim(
+    movieName,
+    movieYear,
+    seasonNumber,
+    episodeNumber,
+    streamType,
+    rawId.startsWith("tt")
+        ? rawId.split(":")[0]
+        : "",
+    kkphimTitleVariants,
+    kkphimSeasonContext
+);
 
     } catch (e) {
         console.log(
@@ -41566,34 +49382,183 @@ const animeProvidersEnabled =
       })
   );
 
-  // AnimeHay: chỉ khởi chạy khi điều kiện cho phép.
-  const animehayPromise = (async () => {
-      if (!animeProvidersEnabled) {
-          console.log(
-              "[ANIMEHAY] SKIPPED: metadata không cho thấy nội dung anime/hoạt hình."
-          );
-          return [];
-      }
 
-      try {
-          return await fetchAnimeHay(
-              movieName,
-              movieYear,
-              seasonNumber,
-              episodeNumber,
-              streamType,
-              rawId.startsWith("tt")
-                  ? rawId.split(":")[0]
-                  : ""
-          );
-      } catch (e) {
-          console.error(
-              "[ANIMEHAY] FETCH ERROR:",
-              e?.message || e
-          );
-          return [];
-      }
-  })();
+// =====================================================
+// ANIMEHAY — LEGACY + EXTERNAL ADDON
+// Chạy song song, không ảnh hưởng provider khác.
+// =====================================================
+
+const animehayPromise = (async () => {
+    if (!animeProvidersEnabled) {
+        console.log(
+            "[ANIMEHAY] SKIPPED: metadata không cho thấy anime."
+        );
+
+        return [];
+    }
+
+    let legacyTimer = null;
+
+    try {
+        const legacyPromise = Promise.race([
+ 
+fetchAnimeHay(
+    movieName,
+    movieYear,
+    seasonNumber,
+    episodeNumber,
+    streamType,
+    rawId.startsWith("tt")
+        ? rawId.split(":")[0]
+        : "",
+    movinaBuildKKPhimSeasonContext(
+        resolvedMetadata,
+        seasonNumber,
+        episodeNumber
+    ),
+    movinaBuildProviderSearchContext(
+        {
+            title: movieName,
+            titles: [
+                resolvedMetadata?.name,
+                resolvedMetadata?.origin_name,
+                resolvedMetadata?.original_name,
+                resolvedMetadata?.title,
+                resolvedMetadata?.english_name,
+                resolvedMetadata?.englishName,
+                resolvedMetadata?.aliases,
+                resolvedMetadata?.alternative_titles,
+                resolvedMetadata?.titles
+            ],
+            year: movieYear,
+            identityYear: movieYear,
+            imdbId: rawId.startsWith("tt")
+                ? rawId.split(":")[0]
+                : "",
+            type: streamType
+        },
+        {
+            title: movieName,
+            year: movieYear,
+            type: streamType,
+            seasonNumber,
+            episodeNumber
+        }
+    ).searchTitles.slice(1, 8)
+),
+
+            new Promise(resolve => {
+                legacyTimer = setTimeout(
+                    () => {
+                        console.log(
+                            "[ANIMEHAY] LEGACY SOFT TIMEOUT:",
+                            {
+                                title: movieName,
+                                year: movieYear,
+                                season: seasonNumber,
+                                episode: episodeNumber,
+                                timeoutMs: 20000
+                            }
+                        );
+
+                        resolve([]);
+                    },
+                    20000
+                );
+            })
+
+        ]);
+
+        const externalPromise =
+            fetchAnimeHayExternalStreams(
+                rawId.startsWith("tt")
+                    ? rawId.split(":")[0]
+                    : "",
+                streamType,
+                seasonNumber,
+                episodeNumber
+            );
+
+        const [
+            legacyResult,
+            externalResult
+        ] = await Promise.all([
+            legacyPromise.catch(error => {
+                console.log(
+                    "[ANIMEHAY] LEGACY ERROR:",
+                    error?.message || error
+                );
+
+                return [];
+            }),
+
+            externalPromise.catch(error => {
+                console.log(
+                    "[ANIMEHAY EXT] ERROR:",
+                    error?.message || error
+                );
+
+                return [];
+            })
+        ]);
+
+        const legacy = Array.isArray(legacyResult)
+            ? legacyResult
+            : [];
+
+        const external = Array.isArray(externalResult)
+            ? externalResult
+            : [];
+
+        // Giữ nguyên các stream cũ.
+        // Chỉ loại bỏ URL trùng hoàn toàn.
+        const seen = new Set();
+
+        const combined = [];
+
+        for (const stream of [
+            ...legacy,
+            ...external
+        ]) {
+            const url = String(
+                stream?.url ||
+                stream?.externalUrl ||
+                ""
+            ).trim();
+
+            if (!url || seen.has(url)) {
+                continue;
+            }
+
+            seen.add(url);
+            combined.push(stream);
+        }
+
+        console.log(
+            "[ANIMEHAY] COMBINED RESULT:",
+            JSON.stringify({
+                legacy: legacy.length,
+                external: external.length,
+                final: combined.length
+            })
+        );
+
+        return combined;
+
+    } catch (error) {
+        console.error(
+            "[ANIMEHAY] COMBINED ERROR:",
+            error?.message || error
+        );
+
+        return [];
+
+    } finally {
+        if (legacyTimer) {
+            clearTimeout(legacyTimer);
+        }
+    }
+})();
 
   
   // =====================================================
@@ -41624,13 +49589,48 @@ const animeProvidersEnabled =
               );
           });
 
-          const fetchPromise = fetchOnflixProvider(
-              movieName,
-              movieYear,
-              seasonNumber,
-              episodeNumber,
-              streamType
-          );
+const onflixTitleVariants =
+    movinaBuildProviderSearchContext(
+        {
+            title: movieName,
+            titles: [
+                resolvedMetadata?.name,
+                resolvedMetadata?.origin_name,
+                resolvedMetadata?.original_name,
+                resolvedMetadata?.title,
+                resolvedMetadata?.english_name,
+                resolvedMetadata?.englishName,
+                resolvedMetadata?.aliases,
+                resolvedMetadata?.alternative_titles,
+                resolvedMetadata?.titles
+            ],
+            year: movieYear,
+            identityYear: movieYear,
+            type: streamType
+        },
+        {
+            title: movieName,
+            year: movieYear,
+            type: streamType,
+            seasonNumber,
+            episodeNumber
+        }
+    ).searchTitles.slice(1, 7);
+
+const fetchPromise = fetchOnflixProvider(
+    movieName,
+    movieYear,
+    seasonNumber,
+    episodeNumber,
+    streamType,
+    movinaBuildKKPhimSeasonContext(
+        resolvedMetadata,
+        seasonNumber,
+        episodeNumber
+    ),
+    [],
+    onflixTitleVariants
+);
 
           const result = await Promise.race([
               fetchPromise,
@@ -41665,51 +49665,546 @@ const animeProvidersEnabled =
       }
   })();
 
+  // =====================================================
+  // PHIMHDCS — TẬP HỢP TÊN ĐÃ XÁC MINH THEO IMDb
+  // =====================================================
+
+  const phimhdcsImdbIdForTitles =
+      rawId.startsWith("tt")
+          ? String(rawId.split(":")[0] || "").trim().toLowerCase()
+          : "";
+
+  const phimhdcsCacheKey =
+      phimhdcsImdbIdForTitles
+          ? String(streamType || "movie") +
+            ":" +
+            phimhdcsImdbIdForTitles
+          : "";
+
+  const phimhdcsCachedEntry =
+      phimhdcsCacheKey
+          ? MOVINA_PHIMAPI_MATCH_BY_IMDB.get(phimhdcsCacheKey)
+          : null;
+
+  const phimhdcsCachedItem =
+      phimhdcsCachedEntry &&
+      phimhdcsCachedEntry.expiresAt > Date.now()
+          ? phimhdcsCachedEntry.item
+          : null;
+
+  const phimhdcsTitleVariants = [
+      movieName,
+
+      resolvedMetadata?.name,
+      resolvedMetadata?.origin_name,
+      resolvedMetadata?.original_name,
+      resolvedMetadata?.title,
+
+      phimhdcsCachedItem?.name,
+      phimhdcsCachedItem?.origin_name,
+      phimhdcsCachedItem?.original_name,
+      phimhdcsCachedItem?.title
+  ]
+      .map(value => String(value || "").replace(/\s+/g, " ").trim())
+      .filter(Boolean)
+      .filter((value, index, list) => list.indexOf(value) === index);
+
+  console.log(
+      "[PHIMHDCS] IMDb TITLE CONTEXT:",
+      JSON.stringify({
+          imdbId: phimhdcsImdbIdForTitles || null,
+          cacheHit: Boolean(phimhdcsCachedItem),
+          primaryTitle: movieName,
+          variants: phimhdcsTitleVariants
+      })
+  );
+
+
+
+// =====================================================
+// [NGUONC IDENTITY BRIDGE] CANONICAL ID CHANNEL
+// =====================================================
+
+let resolveMovinaNguonCCanonicalIdentity = null;
+
+let movinaNguonCCanonicalIdentitySettled = false;
+
+const movinaNguonCCanonicalIdentityStartedAt = Date.now();
+const MOVINA_NGUONC_IDENTITY_WAIT_MS = 500;
+
+const movinaNguonCCanonicalIdentityPromise =
+    new Promise(resolve => {
+        resolveMovinaNguonCCanonicalIdentity = resolve;
+    });
+
+function movinaPublishNguonCCanonicalIdentity(identity) {
+    if (movinaNguonCCanonicalIdentitySettled) {
+        return;
+    }
+
+    movinaNguonCCanonicalIdentitySettled = true;
+
+    resolveMovinaNguonCCanonicalIdentity(
+        identity || null
+    );
+}
+
+async function movinaWaitForNguonCCanonicalIdentity() {
+    if (movinaNguonCCanonicalIdentitySettled) {
+        return await movinaNguonCCanonicalIdentityPromise;
+    }
+
+    const elapsed =
+        Date.now() - movinaNguonCCanonicalIdentityStartedAt;
+
+    const remaining =
+        Math.max(
+            0,
+            MOVINA_NGUONC_IDENTITY_WAIT_MS - elapsed
+        );
+
+    if (remaining <= 0) {
+        return null;
+    }
+
+    let timer = null;
+
+    try {
+        return await Promise.race([
+            movinaNguonCCanonicalIdentityPromise,
+
+            new Promise(resolve => {
+                timer = setTimeout(
+                    () => resolve(null),
+                    remaining
+                );
+            })
+        ]);
+    } finally {
+        if (timer) {
+            clearTimeout(timer);
+        }
+    }
+}
+
+function movinaCanonicalNormalizeTitle(value) {
+    return String(value || "")
+        .toLowerCase()
+        .normalize("NFD")
+        .replace(/[\u0300-\u036f]/g, "")
+        .replace(/đ/g, "d")
+        .replace(/[^\p{L}\p{N}]+/gu, " ")
+        .replace(/\s+/g, " ")
+        .trim();
+}
+
+function movinaCandidateMatchesNguonCCanonical(
+    candidate,
+    canonicalIdentity
+) {
+    if (!candidate || !canonicalIdentity) {
+        return false;
+    }
+
+    const candidateImdbId = String(
+        candidate?.imdb_id ||
+        candidate?.imdbId ||
+        (
+            typeof candidate?.imdb === "string"
+                ? candidate.imdb
+                : candidate?.imdb?.id
+        ) ||
+        ""
+    ).trim().toLowerCase();
+
+    const canonicalImdbId = String(
+        canonicalIdentity.imdbId || ""
+    ).trim().toLowerCase();
+
+    // Nếu cả hai phía có IMDb ID, bắt buộc phải trùng.
+    if (
+        /^tt\d+$/i.test(candidateImdbId) &&
+        /^tt\d+$/i.test(canonicalImdbId)
+    ) {
+        return candidateImdbId === canonicalImdbId;
+    }
+
+    // Nếu provider không trả IMDb ID,
+    // đối chiếu tên trong các alias của kết quả NguonC.
+    const candidateTitles = [
+        candidate?.name,
+        candidate?.origin_name,
+        candidate?.original_name,
+        candidate?.title
+    ]
+        .map(movinaCanonicalNormalizeTitle)
+        .filter(Boolean);
+
+    const canonicalTitles = [
+        canonicalIdentity.title,
+        ...(Array.isArray(canonicalIdentity.titles)
+            ? canonicalIdentity.titles
+            : [])
+    ]
+        .map(movinaCanonicalNormalizeTitle)
+        .filter(Boolean);
+
+    const titleMatches = candidateTitles.some(title =>
+        canonicalTitles.includes(title)
+    );
+
+    if (!titleMatches) {
+        return false;
+    }
+
+    const candidateYear = Number(
+        candidate?.year ||
+        candidate?.release_year ||
+        candidate?.releaseYear ||
+        0
+    );
+
+    const canonicalYear = Number(
+        canonicalIdentity.year || 0
+    );
+
+    if (
+        candidateYear &&
+        canonicalYear &&
+        Math.abs(candidateYear - canonicalYear) > 1
+    ) {
+        return false;
+    }
+
+    return true;
+}
+
+
+// =====================================================
+// NGUONC — UNIVERSAL TITLE IDENTITY
+// =====================================================
+
+const nguoncUniversalTitleIdentityPromise =
+    movinaBuildUniversalTitleIdentity({
+        title: movieName,
+        year: movieYear,
+        type: streamType,
+        imdbId: phimhdcsImdbIdForTitles,
+        metadata: resolvedMetadata,
+        cachedItem: phimhdcsCachedItem
+    });
+
 
   // NguonC, VSMov và PhimHDCS chạy đồng thời.
   const providerResultsPromise = Promise.allSettled([
-      fetchNguonC(nguonCFallbackName),
+
+      
+(async () => {
+    const identity =
+        await nguoncUniversalTitleIdentityPromise;
+
+    console.log(
+        "[NGUONC] UNIVERSAL IDENTITY READY:",
+        JSON.stringify({
+            title: movieName,
+            imdbId: identity.imdbId || null,
+            titleCount: identity.titles.length,
+            titles: identity.titles
+        })
+    );
+
+
+    return await fetchNguonC(
+        nguonCFallbackName,
+        {
+            titleVariants: identity.titles,
+            year: movieYear,
+            type: streamType,
+            imdbId: identity.imdbId,
+
+            onCanonicalIdentity: async ({
+                selectedMovie,
+                detailMovie,
+                type,
+                slug
+            }) => {
+                try {
+                    // Lấy IMDb ID nếu NguonC có sẵn.
+                    const directImdbId = String(
+                        selectedMovie?.imdb_id ||
+                        selectedMovie?.imdbId ||
+                        (
+                            typeof selectedMovie?.imdb === "string"
+                                ? selectedMovie.imdb
+                                : selectedMovie?.imdb?.id
+                        ) ||
+                        detailMovie?.imdb_id ||
+                        detailMovie?.imdbId ||
+                        (
+                            typeof detailMovie?.imdb === "string"
+                                ? detailMovie.imdb
+                                : detailMovie?.imdb?.id
+                        ) ||
+                        ""
+                    ).trim().toLowerCase();
+
+                    // Không truyền slug để tránh tác động
+                    // đến cơ chế promote catalog hiện tại.
+                    const identityItem = {
+                        ...selectedMovie,
+                        slug: "",
+                        imdb_id: directImdbId
+                    };
+
+                    const identityDetail = {
+                        ...detailMovie,
+                        slug: "",
+                        imdb_id: directImdbId
+                    };
+
+                    // Xác minh IMDb từ chính phim NguonC đã chọn.
+                    const verifiedImdbId =
+                        await movinaResolveAndVerifyImdb(
+                            identityItem,
+                            identityDetail,
+                            type,
+                            {
+                                yearTolerance: 1,
+                                allowMissingYear: true
+                            }
+                        );
+
+                    const normalizedImdbId =
+                        String(verifiedImdbId || "")
+                            .trim()
+                            .toLowerCase();
+
+                    if (!/^tt\d+$/i.test(normalizedImdbId)) {
+                        console.log(
+                            "[NGUONC CANONICAL ID FAIL]:",
+                            JSON.stringify({
+                                title:
+                                    selectedMovie?.name ||
+                                    detailMovie?.name ||
+                                    "",
+                                year:
+                                    detailMovie?.year ||
+                                    selectedMovie?.year ||
+                                    0,
+                                slug,
+                                reason: "IMDb verification failed"
+                            })
+                        );
+
+                        movinaPublishNguonCCanonicalIdentity(null);
+                        return null;
+                    }
+
+ 
+const canonicalIdentity = {
+    imdbId: normalizedImdbId,
+
+    title:
+        detailMovie?.name ||
+        selectedMovie?.name ||
+        "",
+
+    titles: [
+        detailMovie?.name,
+        detailMovie?.origin_name,
+        detailMovie?.original_name,
+        detailMovie?.title,
+        selectedMovie?.name,
+        selectedMovie?.origin_name,
+        selectedMovie?.original_name,
+        selectedMovie?.title
+    ]
+        .map(value => String(value || "").trim())
+        .filter(Boolean)
+        .filter((value, index, list) =>
+            list.indexOf(value) === index
+        ),
+
+    year:
+        Number(
+            detailMovie?.year ||
+            selectedMovie?.year ||
+            0
+        ),
+
+    type,
+    slug
+};
+
+
+                    console.log(
+                        "[NGUONC CANONICAL ID READY]:",
+                        JSON.stringify(canonicalIdentity)
+                    );
+
+                    movinaPublishNguonCCanonicalIdentity(
+                        canonicalIdentity
+                    );
+
+                    return canonicalIdentity;
+
+                } catch (error) {
+                    console.log(
+                        "[NGUONC CANONICAL ID ERROR]:",
+                        error?.message || error
+                    );
+
+                    movinaPublishNguonCCanonicalIdentity(null);
+
+                    return null;
+                }
+            }
+        }
+    );
+
+})(),
 
       fetchVSMov(
           movieName,
           movieYear,
           seasonNumber,
           episodeNumber,
-          streamType
-      ),
+          streamType,
 
-      scrapePhimHDCS(
-          movieName,
-          movieYear,
-          seasonNumber,
-          episodeNumber,
-          streamType
-      )
+          async () => {
+              // Ưu tiên Canonical Identity đã được NguonC xác minh.
+              const canonicalIdentity =
+                  await movinaWaitForNguonCCanonicalIdentity();
+
+              if (canonicalIdentity) {
+                  return canonicalIdentity;
+              }
+
+              // Nếu NguonC chưa có kết quả sau thời gian chờ,
+              // dùng Universal Identity đã được MOVINA xác minh.
+              const universalIdentity =
+                  await nguoncUniversalTitleIdentityPromise;
+
+              return {
+                  imdbId:
+                      universalIdentity?.imdbId || "",
+
+                  title:
+                      movieName,
+
+                  titles:
+                      Array.isArray(universalIdentity?.titles)
+                          ? universalIdentity.titles
+                          : [],
+
+                  year:
+                      Number(
+                          universalIdentity?.identityYear ||
+                          movieYear ||
+                          0
+                      )
+              };
+          },
+
+          movinaCandidateMatchesNguonCCanonical
+      ),
+      
+(async () => {
+    const identity =
+        await nguoncUniversalTitleIdentityPromise;
+
+    console.log(
+        "[PHIMHDCS] UNIVERSAL IDENTITY READY:",
+        JSON.stringify({
+            title: movieName,
+            imdbId: identity.imdbId || null,
+            year: movieYear,
+            type: streamType,
+            titleCount: identity.titles.length,
+            titles: identity.titles
+        })
+    );
+
+return await scrapePhimHDCS(
+    movieName,
+    movieYear,
+    seasonNumber,
+    episodeNumber,
+    streamType,
+    identity.titles,
+    identity.imdbId || phimhdcsImdbIdForTitles,
+    movinaBuildKKPhimSeasonContext(
+        resolvedMetadata,
+        seasonNumber,
+        episodeNumber
+    )
+);
+
+})()
+
+
   ]);
 
   // PhimLongTieng bắt đầu sớm, chỉ chờ KKPhim để lấy
   // bằng chứng hỗ trợ. Không chờ NguonC/VSMov/PhimHDCS.
   const longtiengPromise = (async () => {
       try {
-          const kkphimSupport = await kkphimPromise;
+         
+const kkphimSupport = await kkphimPromise;
 
-          const supportContext = {
-              originalName: movieName,
-              targetYear: movieYear,
-              seasonNumber,
-              episodeNumber,
-              streamType,
+// Dùng Universal Identity đã được MOVINA xác định.
+// Không tự lấy năm khác nếu không có IMDb ID hợp lệ.
+const pltUniversalIdentity =
+    await nguoncUniversalTitleIdentityPromise;
 
-              kkphim: Array.isArray(kkphimSupport)
-                  ? kkphimSupport
-                  : [],
+const pltIdentityImdbId =
+    String(pltUniversalIdentity?.imdbId || "")
+        .trim()
+        .toLowerCase();
 
-              // Các nguồn này vẫn đang chạy song song.
-              // PhimLongTieng tự đối chiếu bằng tên/năm/tập.
-              nguonc: [],
-              vsmov: [],
-              phimhdcs: []
-          };
+const pltIdentityYear =
+    Number(pltUniversalIdentity?.identityYear) || 0;
+
+const pltUseVerifiedIdentity =
+    /^tt\d+$/i.test(pltIdentityImdbId) &&
+    pltIdentityYear > 0;
+
+const supportContext = {
+    originalName: movieName,
+
+    targetYear: movieYear,
+
+    identityYear: pltUseVerifiedIdentity
+        ? pltIdentityYear
+        : 0,
+
+    imdbId: pltUseVerifiedIdentity
+        ? pltIdentityImdbId
+        : "",
+
+    seasonNumber,
+    episodeNumber,
+    streamType,
+
+    kkphim: Array.isArray(kkphimSupport)
+        ? kkphimSupport
+        : [],
+
+    nguonc: [],
+    vsmov: [],
+    phimhdcs: []
+};
+
+console.log(
+    "[PHIMLONGTIENG] IDENTITY YEAR CONTEXT:",
+    {
+        requestedYear: movieYear,
+        identityYear: pltIdentityYear,
+        imdbId: pltIdentityImdbId,
+        usingVerifiedIdentity: pltUseVerifiedIdentity
+    }
+);
+
 
           const streams = await scrapePhimLongTieng(
               movieName,
@@ -41785,6 +50280,11 @@ const animeProvidersEnabled =
       }
   ];
 
+console.log(
+    "[MOVINA LATENCY] CORE PROVIDERS READY:",
+    Date.now() - movinaStreamStartedAt,
+    "ms"
+);
 
 // =====================================================
 // 9. LẤY KẾT QUẢ TỪ CÁC NGUỒN
@@ -41859,27 +50359,217 @@ console.log(
 // Browser sẽ mở NguonC Client và tự tìm đúng phim/năm/tập.
 // =====================================================
 
+
+// =====================================================
+// NGUONC — BUILD UNIVERSAL TITLE VARIANTS
+// =====================================================
+
+const nguoncUniversalTitleIdentity =
+    await nguoncUniversalTitleIdentityPromise;
+
+const nguoncTitleVariants =
+    nguoncUniversalTitleIdentity.titles;
+
+console.log(
+    "[NGUONC] UNIVERSAL TITLE ALIASES:",
+    JSON.stringify({
+        imdbId:
+            nguoncUniversalTitleIdentity.imdbId || null,
+        title: movieName,
+        count: nguoncTitleVariants.length,
+        variants: nguoncTitleVariants
+    })
+);
+
+
+// =====================================================
+// NGUONC CLIENT URL
+// =====================================================
+
+// =====================================================
+// NGUONC — SEASON YEAR RESOLUTION
+// Lấy năm phát hành từ tập đầu tiên của mùa đang mở.
+// Nếu không có dữ liệu thì dùng năm gốc của series.
+// =====================================================
+
+const nguoncSeasonYear = (() => {
+    if (
+        streamType !== "series" ||
+        !Number.isInteger(Number(seasonNumber)) ||
+        Number(seasonNumber) < 1
+    ) {
+        return 0;
+    }
+
+    const videos = Array.isArray(resolvedMetadata?.videos)
+        ? resolvedMetadata.videos
+        : [];
+
+    const seasonVideos = videos
+        .map(video => {
+            const videoId = String(video?.id || "");
+
+            const idMatch = videoId.match(
+                /^tt\d+:(\d+):(\d+)$/i
+            );
+
+            const videoSeason = Number(
+                video?.season ?? idMatch?.[1] ?? 0
+            );
+
+            const videoEpisode = Number(
+                video?.episode ?? idMatch?.[2] ?? 999999
+            );
+
+            const rawRelease =
+                video?.released ||
+                video?.releaseInfo ||
+                video?.release_date ||
+                video?.firstAired ||
+                video?.aired ||
+                video?.year ||
+                "";
+
+            const yearMatch = String(rawRelease).match(
+                /\b(?:19|20)\d{2}\b/
+            );
+
+            return {
+                season: videoSeason,
+                episode: videoEpisode,
+                year: yearMatch ? Number(yearMatch[0]) : 0
+            };
+        })
+        .filter(video =>
+            video.season === Number(seasonNumber) &&
+            video.episode > 0
+        )
+        .sort((a, b) => a.episode - b.episode);
+
+    const firstDatedEpisode = seasonVideos.find(
+        video => video.year > 0
+    );
+
+    return firstDatedEpisode?.year || 0;
+})();
+
+// =====================================================
+// NGUONC — BUILD SEASON EPISODE COUNTS
+// Dùng để ánh xạ tập mùa sang thứ tự tập toàn series.
+// Chỉ chấp nhận mùa có số tập liên tục từ 1.
+// =====================================================
+
+const nguoncSeasonEpisodeCounts = (() => {
+    if (streamType !== "series") {
+        return {};
+    }
+
+    const videos = Array.isArray(resolvedMetadata?.videos)
+        ? resolvedMetadata.videos
+        : [];
+
+    const seasonEpisodes = new Map();
+
+    for (const video of videos) {
+        const videoId = String(video?.id || "");
+
+        const idMatch = videoId.match(
+            /^tt\d+:(\d+):(\d+)$/i
+        );
+
+        const season = Number(
+            video?.season ?? idMatch?.[1] ?? 0
+        );
+
+        const episode = Number(
+            video?.episode ?? idMatch?.[2] ?? 0
+        );
+
+        if (
+            !Number.isInteger(season) ||
+            season < 1 ||
+            !Number.isInteger(episode) ||
+            episode < 1
+        ) {
+            continue;
+        }
+
+        if (!seasonEpisodes.has(season)) {
+            seasonEpisodes.set(season, new Set());
+        }
+
+        seasonEpisodes.get(season).add(episode);
+    }
+
+    const result = {};
+
+    for (const [season, episodeSet] of seasonEpisodes) {
+        const numbers = [...episodeSet].sort(
+            (a, b) => a - b
+        );
+
+        const isContiguous = numbers.every(
+            (episode, index) => episode === index + 1
+        );
+
+        if (isContiguous && numbers.length > 0) {
+            result[String(season)] = numbers.length;
+        }
+    }
+
+    return result;
+})();
+
+console.log(
+    "[NGUONC] SEASON EPISODE COUNTS:",
+    JSON.stringify(nguoncSeasonEpisodeCounts)
+);
+
+console.log(
+    "[NGUONC] SEASON YEAR RESOLVED:",
+    JSON.stringify({
+        title: movieName,
+        season: seasonNumber,
+        originalYear: movieYear,
+        seasonYear: nguoncSeasonYear,
+        expectedYear: nguoncSeasonYear || movieYear
+    })
+);
+
+const nguoncExpectedYear =
+    nguoncSeasonYear || movieYear;
+
 const nguoncClientUrl =
     "https://my-strem-addon.vercel.app/nguonc-player" +
     "?title=" +
-    encodeURIComponent(
-        movieName
-    ) +
+    encodeURIComponent(movieName) +
     "&year=" +
-    encodeURIComponent(
-        movieYear || 0
-    ) +
+    encodeURIComponent(movieYear || 0) +
+    "&seasonYear=" +
+    encodeURIComponent(nguoncSeasonYear || 0) +
     "&type=" +
-    encodeURIComponent(
-        streamType || "movie"
-    ) +
+    encodeURIComponent(streamType || "movie") +
     "&season=" +
-    encodeURIComponent(
-        seasonNumber || 0
-    ) +
+    encodeURIComponent(seasonNumber || 0) +
     "&episode=" +
+    encodeURIComponent(episodeNumber || 0) +
+    
+"&imdb=" +
+encodeURIComponent(
+    nguoncUniversalTitleIdentity.imdbId || ""
+) +
+"&identityYear=" +
+encodeURIComponent(
+    nguoncUniversalTitleIdentity.identityYear || movieYear || 0
+) +
+"&titles=" +
+
     encodeURIComponent(
-        episodeNumber || 0
+        JSON.stringify(nguoncTitleVariants)
+    ) +
+    "&seasonCounts=" +
+    encodeURIComponent(
+        JSON.stringify(nguoncSeasonEpisodeCounts)
     );
 
 const nguoncClientStream = {
@@ -41937,12 +50627,50 @@ console.log(
 //     Stremio
 // =====================================================
 
-
 let animehay = [];
+let animeHayTimeoutHandle;
+
 try {
-    animehay = await animehayPromise;
+    
+
+const animeHayTimeoutPromise = new Promise(resolve => {
+    animeHayTimeoutHandle = setTimeout(
+        () => resolve(null),
+        8000
+    );
+});
+
+const animeHayResult = await Promise.race([
+    animehayPromise,
+    animeHayTimeoutPromise
+]);
+
+if (animeHayResult === null) {
+    animehay = [];
+
+    console.log(
+        "[ANIMEHAY] SOFT TIMEOUT:",
+        "Quá 8 giây, trả kết quả các nguồn khác mà không tiếp tục chờ AnimeHay."
+    );
+} else {
+    animehay = Array.isArray(animeHayResult)
+        ? animeHayResult
+        : [];
+}
+
+
 } catch (e) {
-    console.error("[ANIMEHAY] FETCH ERROR:", e.message);
+    console.error(
+        "[ANIMEHAY] FETCH ERROR:",
+        e?.message || e
+    );
+
+    animehay = [];
+
+} finally {
+    if (animeHayTimeoutHandle) {
+        clearTimeout(animeHayTimeoutHandle);
+    }
 }
 
 console.log(
@@ -41951,6 +50679,7 @@ console.log(
         ? animehay.length
         : 0
 );
+
 
 
   // =====================================================
@@ -41979,63 +50708,20 @@ console.log(
       onflix.length
   );
 
-
-// =====================================================
-// DEBUG — STREAM THỰC TẾ SAU FETCH
-//
-// Đây là log quan trọng nhất lúc này.
-//
-// Không thay đổi stream.
-// Chỉ kiểm tra object thực tế mà
-// fetchAnimeHay() trả về cho pipeline.
-// =====================================================
-
 console.log(
-    "[ANIMEHAY] FINAL OBJECTS BEFORE MERGE:",
-    JSON.stringify(
-        Array.isArray(animehay)
-            ? animehay.map(
-                stream => ({
-                    name:
-                        stream?.name,
-
-                    title:
-                        stream?.title,
-
-                    url:
-                        stream?.url,
-
-                    externalUrl:
-                        stream?.externalUrl,
-
-                    type:
-                        stream?.type,
-
-                    quality:
-                        stream?.quality,
-
-                    referer:
-                        stream?.referer,
-
-                    headers:
-                        stream?.headers,
-
-                    resolver:
-                        stream?.resolver,
-
-                    resolverOptions:
-                        stream?.resolverOptions,
-
-                    behaviorHints:
-                        stream?.behaviorHints
-                })
-            )
-            : [],
-        null,
-        2
-    )
+    "[MOVINA LATENCY] PROVIDERS READY:",
+    Date.now() - movinaStreamStartedAt,
+    "ms",
+    JSON.stringify({
+        nguonc: nguonc.length,
+        kkphim: kkphim.length,
+        vsmov: vsmov.length,
+        phimlongtieng: longtieng.length,
+        phimhdcs: phimhdcs.length,
+        animehay: animehay.length,
+        onflix: onflix.length
+    })
 );
-
 
 const directStreams = [
 
@@ -42044,7 +50730,6 @@ const directStreams = [
     ...kkphim,
 
     ...vsmov,
-
     ...longtieng,
 
     ...phimhdcs,
@@ -42056,29 +50741,6 @@ const directStreams = [
     nguoncClientStream
 
 ];
-
-console.log(
-    "[DEBUG] DIRECT STREAM DETAILS:",
-    JSON.stringify(
-        directStreams.map(
-            (stream, index) => ({
-                index,
-                name:
-                    stream?.name,
-                title:
-                    stream?.title,
-                url:
-                    stream?.url,
-                externalUrl:
-                    stream?.externalUrl,
-                behaviorHints:
-                    stream?.behaviorHints
-            })
-        ),
-        null,
-        2
-    )
-);
 
 // =====================================================
 // 12. FALLBACK CHUNG
@@ -42330,23 +50992,34 @@ if (animetFallbackTitle && animeProvidersEnabled) {
     // =====================================================
 
     const validDirectStreams =
-        directStreams.filter(
-            stream => {
+        directStreams.filter(stream => {
 
-                if (
-                    !stream ||
-                    typeof stream !== "object"
-                ) {
-                    return false;
-                }
+            if (
+                !stream ||
+                typeof stream !== "object"
+            ) {
+                return false;
+            }
 
-                return Boolean(
-                    stream.url ||
-                    stream.externalUrl
+            const hasHttpUrl =
+                /^https?:\/\//i.test(
+                    String(
+                        stream.url ||
+                        stream.externalUrl ||
+                        ""
+                    ).trim()
                 );
 
-            }
-        );
+            const hasValidYoutubeId =
+                /^[A-Za-z0-9_-]{11}$/.test(
+                    String(stream.ytId || "").trim()
+                );
+
+            return (
+                hasHttpUrl ||
+                hasValidYoutubeId
+            );
+        });
 
     // =====================================================
     // 14. LỌC FALLBACK
@@ -42386,30 +51059,147 @@ if (animetFallbackTitle && animeProvidersEnabled) {
     // 16. LOẠI URL TRÙNG + BẢO TOÀN ONFLIX DIRECT HLS
     // =====================================================
 
-    const seen = new Set();
-    const uniqueStreams = [];
 
-    // 16A. Gộp và loại URL trùng như trước.
-    for (const stream of allStreams) {
-        if (!stream || typeof stream !== "object") {
+const seen = new Set();
+const uniqueStreams = [];
+
+// -----------------------------------------------------
+// [16A] DEDUPE AN TOÀN THEO URL + REQUEST HEADERS
+// -----------------------------------------------------
+
+function movinaStreamHeaderSignature(stream) {
+    const hints = stream?.behaviorHints || {};
+
+    const sources = [
+        stream?.headers,
+        hints?.proxyHeaders?.request,
+        hints?.requestHeaders
+    ];
+
+    const normalized = {};
+
+    for (const source of sources) {
+        if (
+            !source ||
+            typeof source !== "object" ||
+            Array.isArray(source)
+        ) {
             continue;
         }
 
-        const url = String(
-            stream.url || stream.externalUrl || ""
+        for (const [key, value] of Object.entries(source)) {
+            if (value === undefined || value === null) {
+                continue;
+            }
+
+            normalized[String(key).toLowerCase()] =
+                String(value).trim();
+        }
+    }
+
+    return JSON.stringify(
+        Object.keys(normalized)
+            .sort()
+            .map(key => [key, normalized[key]])
+    );
+}
+
+function movinaStreamHeadersCompatible(a, b) {
+    return (
+        movinaStreamHeaderSignature(a) ===
+        movinaStreamHeaderSignature(b)
+    );
+}
+
+function movinaAppendStreamSourceName(target, incoming) {
+    if (!target || !incoming) return;
+
+    const currentName =
+        String(target.name || "").trim();
+
+    const incomingName =
+        String(
+            incoming.name ||
+            incoming.provider ||
+            incoming.source ||
+            ""
         ).trim();
 
-        if (!/^https?:\/\//i.test(url)) {
-            continue;
-        }
+    if (!incomingName) return;
 
-        if (seen.has(url)) {
-            continue;
-        }
+    const names = currentName
+        ? currentName.split(/\s+\/\s+/).map(s => s.trim()).filter(Boolean)
+        : [];
 
-        seen.add(url);
-        uniqueStreams.push(stream);
+    if (!names.includes(incomingName)) {
+        names.push(incomingName);
     }
+
+    if (names.length > 0) {
+        target.name = names.join(" / ");
+    }
+}
+
+const seenVariants = new Map();
+
+for (const stream of allStreams) {
+    if (!stream || typeof stream !== "object") {
+        continue;
+    }
+
+    const url = String(
+        stream.url ||
+        stream.externalUrl ||
+        ""
+    ).trim();
+
+    const youtubeId =
+        String(stream.ytId || "").trim();
+
+    let dedupeKey = "";
+
+    if (/^https?:\/\//i.test(url)) {
+        dedupeKey = "url:" + url;
+    } else if (
+        /^[A-Za-z0-9_-]{11}$/.test(youtubeId)
+    ) {
+        dedupeKey = "youtube:" + youtubeId;
+    } else {
+        continue;
+    }
+
+    // Cùng URL nhưng khác headers vẫn là hai biến thể riêng.
+    const variantKey =
+        dedupeKey +
+        "|headers:" +
+        movinaStreamHeaderSignature(stream);
+
+    const existingIndex =
+        seenVariants.get(variantKey);
+
+    if (existingIndex !== undefined) {
+        const existingStream =
+            uniqueStreams[existingIndex];
+
+        // Chỉ bổ sung tên nguồn.
+        // Không thay URL, headers, provider hay behaviorHints.
+        movinaAppendStreamSourceName(
+            existingStream,
+            stream
+        );
+
+        continue;
+    }
+
+    seenVariants.set(
+        variantKey,
+        uniqueStreams.length
+    );
+
+    seen.add(dedupeKey);
+    uniqueStreams.push(stream);
+}
+
 
     // 16B. Bảo đảm các luồng PA direct HLS của Onflix
     // được giữ trong danh sách trả về cho Stremio.
@@ -42436,9 +51226,14 @@ if (animetFallbackTitle && animeProvidersEnabled) {
             continue;
         }
 
-        const existingIndex = uniqueStreams.findIndex(
-            item => String(item?.url || "").trim() === url
-        );
+const existingIndex = uniqueStreams.findIndex(
+    item =>
+        String(item?.url || "").trim() === url &&
+        movinaStreamHeadersCompatible(
+            item,
+            stream
+        )
+);
 
         const existing = existingIndex >= 0
             ? uniqueStreams[existingIndex]
@@ -42534,14 +51329,42 @@ if (animetFallbackTitle && animeProvidersEnabled) {
             }
         };
 
-        if (existingIndex >= 0) {
-            // Thay object cùng URL bằng bản đã chuẩn hóa,
-            // không tạo thêm một stream trùng.
-            uniqueStreams[existingIndex] = directStream;
-        } else {
-            seen.add(url);
-            uniqueStreams.push(directStream);
-        }
+
+if (existingIndex >= 0) {
+    // URL và headers tương thích:
+    // Giữ stream hiện tại, chỉ ghép tên Onflix.
+
+    const existingStream =
+        uniqueStreams[existingIndex];
+
+    movinaAppendStreamSourceName(
+        existingStream,
+        directStream
+    );
+
+    console.info(
+        "[MOVINA-ONFLIX] DUPLICATE MERGED",
+        JSON.stringify({
+            name: existingStream.name,
+            url
+        })
+    );
+
+} else {
+    // URL mới hoặc headers khác:
+    // Giữ riêng stream Onflix để không mất khả năng phát.
+
+    uniqueStreams.push(directStream);
+
+    console.info(
+        "[MOVINA-ONFLIX] STREAM PRESERVED SEPARATELY",
+        JSON.stringify({
+            name: directStream.name,
+            url
+        })
+    );
+}
+
 
         onflixDirectRestored++;
 
@@ -42622,14 +51445,22 @@ console.log(
         "========== STREAM END =========="
     );
 
+    
     // =====================================================
     // 18. TRẢ VỀ STREMIO
     // =====================================================
 
-    return {
-        streams:
-            uniqueStreams
-    };
+console.log(
+    "[MOVINA LATENCY] RESPONSE READY:",
+    Date.now() - movinaStreamStartedAt,
+    "ms",
+    "| Total streams:",
+    uniqueStreams.length
+);
+
+return {
+    streams: uniqueStreams
+};
 
 });
 
@@ -42668,8 +51499,6 @@ app.use(
 
     }
 );
-
-
 
 /* ============================================================
    [ROUTE-006] [PROVIDERS: NGUONC] NGUONC PLAYLIST PROXY ENDPOINT
@@ -43251,11 +52080,24 @@ const params =
 const MOVIE_TITLE =
     \`${safeTitle}\`;
 
-const MOVIE_YEAR =
-    Number(
-        params.get("year") ||
-        0
+const MOVIE_IMDB_ID =
+    String(params.get("imdb") || "").trim();
+
+const MOVIE_YEAR = (() => {
+    const rawYear = String(
+        params.get("year") || ""
     );
+
+    const match = rawYear.match(
+        /(?:19|20)[0-9]{2}/
+    );
+
+    return match
+        ? Number(match[0])
+        : 0;
+})();
+
+
 
 const STREAM_TYPE =
     params.get("type") ||
@@ -43272,6 +52114,136 @@ const EPISODE_NUMBER =
         params.get("episode") ||
         0
     );
+
+const SEASON_YEAR = (() => {
+    const rawYear = String(
+        params.get("seasonYear") || ""
+    );
+
+    const match = rawYear.match(
+        /(?:19|20)[0-9]{2}/
+    );
+
+    return match
+        ? Number(match[0])
+        : 0;
+})();
+
+
+const IDENTITY_YEAR = (() => {
+    const rawYear = String(
+        params.get("identityYear") || ""
+    );
+
+    const match = rawYear.match(
+        /(?:19|20)[0-9]{2}/
+    );
+
+    return match
+        ? Number(match[0])
+        : 0;
+})();
+
+// Series vẫn ưu tiên năm mùa như logic hiện tại.
+// Phim lẻ ưu tiên năm Cinemeta đã xác minh.
+const EXPECTED_CONTENT_YEAR =
+    STREAM_TYPE === "series" && SEASON_YEAR > 0
+        ? SEASON_YEAR
+        : (IDENTITY_YEAR || MOVIE_YEAR);
+
+
+// =====================================================
+// NGUONC — READ SEASON EPISODE COUNTS
+// =====================================================
+
+const SEASON_EPISODE_COUNTS = (() => {
+    try {
+        const parsed = JSON.parse(
+            params.get("seasonCounts") || "{}"
+        );
+
+        if (
+            !parsed ||
+            typeof parsed !== "object" ||
+            Array.isArray(parsed)
+        ) {
+            return {};
+        }
+
+        const result = {};
+
+        for (const [season, count] of Object.entries(parsed)) {
+            const seasonNumber = Number(season);
+            const episodeCount = Number(count);
+
+            if (
+                Number.isInteger(seasonNumber) &&
+                seasonNumber >= 1 &&
+                Number.isInteger(episodeCount) &&
+                episodeCount > 0
+            ) {
+                result[String(seasonNumber)] = episodeCount;
+            }
+        }
+
+        return result;
+
+    } catch (e) {
+        console.warn(
+            "[NGUONC CLIENT] INVALID SEASON COUNTS:",
+            e
+        );
+
+        return {};
+    }
+})();
+
+function getNguonCGlobalEpisode(season, episode) {
+    const requestedSeason = Number(season);
+    const requestedEpisode = Number(episode);
+
+    if (
+        !Number.isInteger(requestedSeason) ||
+        requestedSeason < 1 ||
+        !Number.isInteger(requestedEpisode) ||
+        requestedEpisode < 1
+    ) {
+        return 0;
+    }
+
+    let totalEpisodesBefore = 0;
+
+    for (
+        let currentSeason = 1;
+        currentSeason < requestedSeason;
+        currentSeason++
+    ) {
+        const count =
+            SEASON_EPISODE_COUNTS[String(currentSeason)];
+
+        // Thiếu dữ liệu một mùa thì không được đoán.
+        if (
+            !Number.isInteger(count) ||
+            count < 1
+        ) {
+            return 0;
+        }
+
+        totalEpisodesBefore += count;
+    }
+
+    return totalEpisodesBefore + requestedEpisode;
+}
+
+console.log(
+    "[NGUONC CLIENT] EXPECTED YEAR:",
+    {
+        originalYear: MOVIE_YEAR,
+        seasonYear: SEASON_YEAR,
+        expectedYear: EXPECTED_CONTENT_YEAR,
+        season: SEASON_NUMBER
+    }
+);
 
 const API_BASE =
     "https://phim.nguonc.com/api";
@@ -43303,181 +52275,219 @@ const openNguonC =
 
 
 // =====================================================
-// NORMALIZE TITLE
+// NORMALIZE TITLE + TITLE ALIASES
 // =====================================================
 
-function normalizeTitle(
-    value
-) {
+const MOVIE_TITLE_VARIANTS = (() => {
+    let supplied = [];
 
-    return String(
-        value ||
-        ""
-    )
+    try {
+        const parsed = JSON.parse(
+            params.get("titles") || "[]"
+        );
+
+        if (Array.isArray(parsed)) {
+            supplied = parsed;
+        }
+    } catch (e) {}
+
+    return [
+        ...new Set(
+            [MOVIE_TITLE, ...supplied]
+                .map(value => String(value || "").trim())
+                .filter(Boolean)
+        )
+    ].slice(0, 24);
+})();
+
+function normalizeTitle(value) {
+    return String(value || "")
         .normalize("NFD")
-        .replace(
-            /[\\\\u0300-\\\\u036f]/g,
-            ""
-        )
+        .replace(/[\\u0300-\\u036f]/g, "")
+        .replace(/đ/g, "d")
         .toLowerCase()
-        .replace(
-            /[^a-z0-9]+/g,
-            " "
-        )
-        .replace(
-            /\\\\s+/g,
-            " "
-        )
+        .replace(/[^\\p{L}\\p{N}]+/gu, " ")
+        .replace(/\\s+/g, " ")
         .trim();
-
 }
 
+function normalizeIdentityTitle(value) {
+    return normalizeTitle(value)
+        .replace(/\\b(?:19|20)[0-9]{2}\\b/g, " ")
+        .replace(/\\s+/g, " ")
+        .trim();
+}
+
+// [NGUONC-SEASON-IDENTITY-01]
+// So sánh danh tính series mà không phụ thuộc hậu tố mùa.
+function normalizeNguonCSeriesTitle(value) {
+    return normalizeIdentityTitle(value)
+        .replace(
+            /\\b(?:season|mua|phan|part)\\s*0*\\d+\\b/g,
+            " "
+        )
+        .replace(
+            /\\bS\\s*0*\\d+\\b/g,
+            " "
+        )
+        .replace(
+            /\\b0*\\d+(?:st|nd|rd|th)\\s+season\\b/g,
+            " "
+        )
+        .replace(
+            /\\b0*\\d+\\s*期/g,
+            " "
+        )
+        .replace(/\\s+/g, " ")
+        .trim();
+}
 
 // =====================================================
-// SCORE NGUONC SEARCH RESULT
-// =====================================================
-// TITLE = tiêu chí chính.
-// YEAR  = tiêu chí ưu tiên, không phải điều kiện bắt buộc.
+// STRICT NGUONC IDENTITY MATCHING
 // =====================================================
 
-function scoreMovie(
-    item
-) {
 
-    const target =
-        normalizeTitle(
-            MOVIE_TITLE
+function scoreMovie(item) {
+    const targetTitles = [
+        ...new Set(
+            MOVIE_TITLE_VARIANTS
+                .map(normalizeNguonCSeriesTitle)
+                .filter(Boolean)
+        )
+    ];
+
+    if (!targetTitles.length || !item) {
+        return -10000;
+    }
+
+    const rawTitles = [
+        item?.name,
+        item?.origin_name,
+        item?.original_name,
+        item?.title,
+        item?.english_name
+    ]
+        .map(value => String(value || "").trim())
+        .filter(Boolean);
+
+    const candidateTitles = [
+        ...new Set(
+            rawTitles
+                .map(normalizeNguonCSeriesTitle)
+                .filter(Boolean)
+        )
+    ];
+
+    const exactTitleMatch =
+        targetTitles.some(target =>
+            candidateTitles.includes(target)
         );
 
-    const name =
-        normalizeTitle(
-            item?.name
+    const containsTitleMatch =
+        targetTitles.some(target =>
+            target.length >= 5 &&
+            candidateTitles.some(candidate =>
+                candidate.length >= 5 &&
+                (
+                    candidate.includes(target) ||
+                    target.includes(candidate)
+                )
+            )
         );
 
-    const origin =
-        normalizeTitle(
-            item?.origin_name ||
-            item?.original_name
+    const matchedKeywords =
+        Array.isArray(item?.__movinaMatchedKeywords)
+            ? item.__movinaMatchedKeywords
+            : [];
+
+    const searchedByKnownAlias =
+        matchedKeywords.some(keyword => {
+            const normalizedKeyword =
+                normalizeNguonCSeriesTitle(keyword);
+
+            return targetTitles.some(target =>
+                target === normalizedKeyword ||
+                (
+                    target.length >= 5 &&
+                    normalizedKeyword.length >= 5 &&
+                    (
+                        target.includes(normalizedKeyword) ||
+                        normalizedKeyword.includes(target)
+                    )
+                )
+            );
+        });
+
+    let candidateYear = 0;
+
+    const yearFields = [
+        item?.year,
+        item?.release_year,
+        item?.releaseYear,
+        ...rawTitles
+    ];
+
+    for (const value of yearFields) {
+        const match = String(value || "").match(
+            /(?:19|20)[0-9]{2}/
         );
 
-    const itemYear =
-        Number(
-            item?.year ||
-            item?.release_year ||
-            item?.releaseYear ||
-            0
-        );
+        if (match) {
+            candidateYear = Number(match[0]);
+            break;
+        }
+    }
 
-    const rawName =
-        String(
-            item?.name ||
-            ""
-        ).trim();
+    const candidateType = String(
+        item?.type ||
+        item?.movie_type ||
+        item?.movieType ||
+        item?.category ||
+        ""
+    ).toLowerCase();
+
+    const candidateIsSeries =
+        /series|serial|phim[- ]?bo/.test(candidateType);
+
+    const candidateIsMovie =
+        /movie|single|phim[- ]?le/.test(candidateType);
 
     let score = 0;
 
-    // =================================================
-    // TITLE MATCH
-    // =================================================
-
-    if (name === target) {
+    if (exactTitleMatch) {
+        score += 3000;
+    } else if (containsTitleMatch) {
+        score += 2000;
+    } else if (searchedByKnownAlias) {
         score += 1000;
+    } else {
+        return -10000;
     }
 
-    if (origin === target) {
-        score += 1000;
+
+if (EXPECTED_CONTENT_YEAR > 0 && candidateYear > 0) {
+    const difference =
+        Math.abs(candidateYear - EXPECTED_CONTENT_YEAR);
+
+    if (difference === 0) {
+        score += 500;
+    } else if (difference === 1) {
+        score += 150;
+    } else {
+        score -= 300;
     }
+}
 
     if (
-        name.includes(target) &&
-        target.length >= 4
+        STREAM_TYPE === "series" &&
+        candidateIsSeries
     ) {
-        score += 300;
-    }
-
-    if (
-        target.includes(name) &&
-        name.length >= 4
+        score += 200;
+    } else if (
+        STREAM_TYPE !== "series" &&
+        candidateIsMovie
     ) {
-        score += 250;
-    }
-
-    if (
-        origin.includes(target) &&
-        target.length >= 4
-    ) {
-        score += 300;
-    }
-
-    if (
-        target.includes(origin) &&
-        origin.length >= 4
-    ) {
-        score += 250;
-    }
-
-    // =================================================
-    // YEAR
-    // =================================================
-    // Đúng năm  → cộng điểm rất cao.
-    // Sai năm   → chỉ giảm nhẹ.
-    // Không có năm → không phạt.
-    //
-    // Như vậy:
-    // - Có bản đúng năm → ưu tiên bản đó.
-    // - Không có bản đúng năm → vẫn chọn được phim.
-    // =================================================
-
-    if (MOVIE_YEAR > 0) {
-
-        if (itemYear === MOVIE_YEAR) {
-
-            score += 5000;
-
-        } else if (itemYear > 0) {
-
-            score -= 500;
-
-        }
-
-        // -------------------------------------------------
-        // Kiểm tra năm nằm trong tên phim
-        // Ví dụ:
-        // Tây Du Ký Phần 1 (1996)
-        // -------------------------------------------------
-
-        const yearMatch =
-            rawName.match(
-                /((19|20)[0-9]{2})/
-            );
-
-        if (yearMatch) {
-
-            const nameYear =
-                Number(
-                    yearMatch[0].replace(
-                        /[^0-9]/g,
-                        ""
-                    )
-                );
-
-            console.log(
-                "[NGUONC CLIENT] NAME YEAR:",
-                rawName,
-                "=>",
-                nameYear
-            );
-
-            if (nameYear === MOVIE_YEAR) {
-
-                score += 7000;
-
-            } else {
-
-                score -= 500;
-
-            }
-        }
+        score += 200;
     }
 
     return score;
@@ -43547,6 +52557,43 @@ function findVideoUrlForEpisode(
         detail?.data?.episodes ||
         [];
 
+// -------------------------------------------------
+// INFER SEASON FROM DETAIL TITLE
+// Một số nguồn đăng mỗi mùa thành một Detail riêng.
+// Khi ấy tên tập chỉ là "Tập 1", không có S04E01.
+// -------------------------------------------------
+
+const detailTitles = [
+    movie?.name,
+    movie?.origin_name,
+    movie?.original_name,
+    movie?.title,
+    movie?.english_name
+]
+    .map(value => String(value || "").trim())
+    .filter(Boolean);
+
+const detailSeasonMatch = detailTitles
+    .join(" ")
+    .match(
+        /(?:\bseason\b|\bmua\b|\bphan\b|\bpart\b)\s*[\[(._-]*\s*0*(\d+)\b/i
+    );
+
+const detailSeason =
+    Number(
+        detail?.__movinaSeasonHint ||
+        detailSeasonMatch?.[1] ||
+        0
+    );
+
+console.log(
+    "[NGUONC CLIENT] DETAIL SEASON CONTEXT:",
+    {
+        detailTitles,
+        detailSeason
+    }
+);
+
     if (
         !Array.isArray(
             episodes
@@ -43571,10 +52618,11 @@ function findVideoUrlForEpisode(
             of episodes
         ) {
 
-            const items =
-                server?.items ||
-                server?.server_data ||
-                [];
+const items =
+    server?.items ||
+    server?.server_data ||
+    server?.list ||
+    [];
 
             if (
                 !Array.isArray(
@@ -43650,6 +52698,22 @@ function findVideoUrlForEpisode(
             episodeNumber
         ) || 1;
 
+const globalTargetEpisode =
+    getNguonCGlobalEpisode(
+        seasonNumber,
+        targetEpisode
+    );
+
+console.log(
+    "[NGUONC CLIENT] GLOBAL EPISODE TARGET:",
+    {
+        season: seasonNumber,
+        episode: targetEpisode,
+        globalEpisode: globalTargetEpisode,
+        seasonCounts: SEASON_EPISODE_COUNTS
+    }
+);
+
     console.log(
         "[NGUONC CLIENT] TARGET:",
         {
@@ -43677,10 +52741,36 @@ function findVideoUrlForEpisode(
                 "NguonC"
             ).trim();
 
+const serverSeasonMatch =
+    serverName.match(
+        /(?:\bseason\b|\bmua\b|\bphan\b|\bpart\b)\s*[\[(._-]*\s*0*(\d+)\b|\bS\s*0*(\d+)\b/i
+    );
+
+const serverSeason =
+    Number(
+        serverSeasonMatch?.[1] ||
+        serverSeasonMatch?.[2] ||
+        0
+    );
+
         const items =
             server?.items ||
             server?.server_data ||
+            server?.list ||
             [];
+
+        console.log(
+            "[NGUONC CLIENT] SERIES SERVER DATA:",
+            {
+                server: serverName,
+                itemsCount: Array.isArray(items)
+                    ? items.length
+                    : -1,
+                hasList: Array.isArray(server?.list),
+                hasItems: Array.isArray(server?.items),
+                hasServerData: Array.isArray(server?.server_data)
+            }
+        );
 
         if (
             !Array.isArray(
@@ -43712,17 +52802,84 @@ function findVideoUrlForEpisode(
             const episode =
                 items[index];
 
-            const episodeName =
-                String(
-                    episode?.name ||
-                    episode?.episode_name ||
-                    episode?.slug ||
-                    episode?.filename ||
-                    ""
-                ).trim();
+const episodeName =
+    String(
+        episode?.name ||
+        episode?.episode_name ||
+        episode?.slug ||
+        episode?.filename ||
+        ""
+    ).trim();
 
-            let detectedEpisode =
-                0;
+// Nhận dạng dạng S02E01.
+const structuredEpisode =
+    episodeName.match(
+        /\bS\s*0*(\d+)\s*E\s*0*(\d+)/i
+    );
+
+// Nhận dạng mùa ghi trong tên tập.
+const episodeSeasonMatch =
+    episodeName.match(
+        /(?:\bseason\b|\bmua\b|\bphan\b|\bpart\b)\s*[\[(._-]*\s*0*(\d+)\b|\bS\s*0*(\d+)\b/i
+    );
+
+let detectedSeason =
+    structuredEpisode
+        ? Number(structuredEpisode[1])
+        : Number(
+    episodeSeasonMatch?.[1] ||
+    episodeSeasonMatch?.[2] ||
+    serverSeason ||
+    detailSeason ||
+    0
+);
+
+// Nếu có thông tin mùa nhưng khác mùa yêu cầu,
+// tuyệt đối không lấy tập này.
+if (
+    Number(seasonNumber) > 0 &&
+    detectedSeason > 0 &&
+    detectedSeason !== Number(seasonNumber)
+) {
+    continue;
+}
+
+// Nếu NguonC không ghi mùa:
+// dùng vị trí tập toàn series từ metadata Stremio.
+let matchedByGlobalPosition = false;
+
+if (
+    Number(seasonNumber) > 1 &&
+    detectedSeason === 0
+) {
+    const globalPosition = index + 1;
+
+    if (
+        globalTargetEpisode > 0 &&
+        globalPosition === globalTargetEpisode
+    ) {
+        matchedByGlobalPosition = true;
+
+        console.log(
+            "[NGUONC CLIENT] GLOBAL EPISODE MATCH:",
+            {
+                server: serverName,
+                requestedSeason: seasonNumber,
+                requestedEpisode: targetEpisode,
+                globalPosition,
+                episodeName
+            }
+        );
+
+    } else {
+        continue;
+    }
+}
+
+let detectedEpisode =
+    structuredEpisode
+        ? Number(structuredEpisode[2])
+        : 0;
 
             // Ví dụ: "01"
             const directNumber =
@@ -43776,14 +52933,17 @@ function findVideoUrlForEpisode(
             // DÙNG VỊ TRÍ TRONG DANH SÁCH
             // =================================================
 
-            if (
-                !detectedEpisode
-            ) {
+if (
+    !detectedEpisode
+) {
+    detectedEpisode = index + 1;
+}
 
-                detectedEpisode =
-                    index + 1;
-
-            }
+// Nếu đã xác minh bằng vị trí toàn series,
+// chuyển về số tập cục bộ của mùa đang yêu cầu.
+if (matchedByGlobalPosition) {
+    detectedEpisode = targetEpisode;
+}
 
             console.log(
                 "[NGUONC CLIENT] CHECK EPISODE:",
@@ -43963,199 +53123,370 @@ function playM3U8(
 // SEARCH
 // =====================================================
 
+
 async function searchNguonC() {
 
     const keywords = [];
 
     function addKeyword(value) {
-
-        const keyword =
-            String(value || "").trim();
+        const keyword = String(value || "").trim();
 
         if (
             keyword &&
-            !keywords.includes(keyword)
+            normalizeTitle(keyword).length >= 3 &&
+            !keywords.some(
+                existing =>
+                    normalizeTitle(existing) ===
+                    normalizeTitle(keyword)
+            )
         ) {
             keywords.push(keyword);
         }
     }
 
-    // =================================================
-    // TỪ KHÓA GỐC
-    // =================================================
-
-    addKeyword(MOVIE_TITLE);
-
-    // =================================================
-    // BIẾN THỂ CHO JOURNEY TO THE WEST
-    // Không dùng normalizeTitle() ở đây.
-    // =================================================
-
-    const rawTitle =
-        String(
-            MOVIE_TITLE || ""
+    // Tập hợp các alias đã được MOVINA xác minh.
+    const variantTitles = [
+        ...new Set(
+            MOVIE_TITLE_VARIANTS
+                .map(value => String(value || "").trim())
+                .filter(Boolean)
         )
-            .trim()
-            .toLowerCase();
+    ];
 
-    if (
-        rawTitle.includes(
-            "journey to the west"
-        )
-    ) {
-
-        addKeyword(
-            "Tây Du Ký"
-        );
-
-        addKeyword(
-            "Tây Du Ký Phần 1"
-        );
-
-        addKeyword(
-            "Tây Du Ký 1996"
-        );
-    }
-
-    console.log(
-        "[NGUONC CLIENT] SEARCH KEYWORDS:",
-        keywords
+    // Ưu tiên tên chính, sau đó là tên có ký tự
+    // thuộc các hệ chữ khác nhau như Việt, Nhật, Trung.
+    const multilingualTitles = variantTitles.filter(
+        title => /[^\\x00-\\x7F]/.test(title)
     );
 
-    let allItems = [];
+    const otherTitles = variantTitles.filter(
+        title => !/[^\\x00-\\x7F]/.test(title)
+    );
 
-    // =================================================
-    // CHẠY TỪNG TỪ KHÓA
-    // =================================================
+    // -------------------------------------------------
+    // [NGUONC-SEASON-SEARCH-01]
+    // TÌM KIẾM THEO MÙA — ƯU TIÊN MÙA ĐƯỢC YÊU CẦU
+    // -------------------------------------------------
 
-    for (
-        const keyword of keywords
-    ) {
+    const requestedSeason =
+        STREAM_TYPE === "series"
+            ? Number(SEASON_NUMBER) || 0
+            : 0;
 
-        const searchUrl =
-            API_BASE +
-            "/films/search?keyword=" +
-            encodeURIComponent(
-                keyword
-            ) +
-            "&page=1";
-
-        console.log(
-            "[NGUONC CLIENT] SEARCH:",
-            keyword
-        );
-
-        const response =
-            await fetch(
-                searchUrl,
-                {
-                    method: "GET",
-                    headers: {
-                        "Accept":
-                            "application/json"
-                    },
-                    cache: "no-store"
-                }
-            );
-
-        if (!response.ok) {
-
-            console.warn(
-                "[NGUONC CLIENT] SEARCH FAILED:",
-                keyword,
-                response.status
-            );
-
-            continue;
-        }
-
-        const data =
-            await response.json();
-
-        let items = [];
-
-        if (
-            Array.isArray(
-                data?.items
+    function removeSeasonLabel(value) {
+        return String(value || "")
+            .replace(
+                /\(\s*(?:season|mùa|phần|phan|part)\s*0*\d+\s*\)/gi,
+                " "
             )
-        ) {
-
-            items =
-                data.items;
-
-        } else if (
-            Array.isArray(
-                data?.data
+            .replace(
+                /\b(?:season|mùa|phần|phan|part)\s*0*\d+\b/gi,
+                " "
             )
-        ) {
-
-            items =
-                data.data;
-
-        } else if (
-            Array.isArray(
-                data?.data?.items
+            .replace(
+                /\bS\s*0*\d+\b/gi,
+                " "
             )
-        ) {
-
-            items =
-                data.data.items;
-        }
-
-        console.log(
-            "[NGUONC CLIENT] SEARCH RESULT:",
-            keyword,
-            items.length
-        );
-
-        allItems =
-            allItems.concat(
-                items
-            );
+            .replace(/\s+/g, " ")
+            .trim();
     }
 
-    // =================================================
-    // LOẠI BỎ KẾT QUẢ TRÙNG
-    // =================================================
+    function getSeasonOrdinal(number) {
+        const lastTwo = number % 100;
 
-    const unique =
-        [];
+        if (lastTwo >= 11 && lastTwo <= 13) {
+            return number + "th";
+        }
 
-    const seen =
-        new Set();
+        switch (number % 10) {
+            case 1: return number + "st";
+            case 2: return number + "nd";
+            case 3: return number + "rd";
+            default: return number + "th";
+        }
+    }
 
-    for (
-        const item of allItems
-    ) {
+    const searchTitles = [
+        ...new Set(
+            variantTitles
+                .map(removeSeasonLabel)
+                .filter(title =>
+                    normalizeTitle(title).length >= 3
+                )
+        )
+    ];
 
-        const slug =
-            String(
-                item?.slug ||
-                ""
-            ).trim();
+
+if (requestedSeason > 1) {
+    // Tên mùa + năm mùa được ưu tiên cao nhất.
+    for (const title of searchTitles.slice(0, 4)) {
+
+        if (EXPECTED_CONTENT_YEAR > 0) {
+            addKeyword(
+                title +
+                " Season " +
+                requestedSeason +
+                " " +
+                EXPECTED_CONTENT_YEAR
+            );
+        }
+
+        addKeyword(
+            title + " Season " + requestedSeason
+        );
+
+        addKeyword(
+            title + " " +
+            getSeasonOrdinal(requestedSeason) +
+            " Season"
+        );
+
+        addKeyword(
+            title + " Phần " + requestedSeason
+        );
+
+        addKeyword(
+            title + " S" + requestedSeason
+        );
+    }
+}
+
+    // Sau từ khóa mùa mới tìm tên phim chung.
+    addKeyword(MOVIE_TITLE);
+
+    for (const title of multilingualTitles.slice(0, 2)) {
+        addKeyword(title);
+    }
+
+    
+// Tìm theo năm phát hành đã xác minh nếu có.
+if (EXPECTED_CONTENT_YEAR > 0) {
+    addKeyword(
+        MOVIE_TITLE + " " + EXPECTED_CONTENT_YEAR
+    );
+
+    for (const title of multilingualTitles.slice(0, 2)) {
+        addKeyword(
+            title + " " + EXPECTED_CONTENT_YEAR
+        );
+    }
+}
+
+
+    // Các alias còn lại.
+    for (const title of otherTitles) {
+        addKeyword(title);
+    }
+
+    // Giữ giới hạn cũ để không tăng số request.
+    const searchKeywords = keywords.slice(0, 8);
+
+    console.log(
+        "[NGUONC CLIENT] SEASON SEARCH KEYWORDS:",
+        {
+            requestedSeason,
+            originalTitles: variantTitles,
+            cleanedTitles: searchTitles,
+            keywords: searchKeywords
+        }
+    );
+
+    console.log(
+        "[NGUONC CLIENT] SOURCE-AWARE SEARCH:",
+        {
+            title: MOVIE_TITLE,
+            year: MOVIE_YEAR,
+            variants: variantTitles.length,
+            multilingual: multilingualTitles.slice(0, 2),
+            keywords: searchKeywords
+        }
+    );
+
+    const allItems = [];
+
+    // Tìm song song tối đa 3 yêu cầu.
+    // Giới hạn thời gian mỗi yêu cầu để không bị chờ vô hạn.
+    let nextKeywordIndex = 0;
+
+    async function searchWorker() {
+        while (nextKeywordIndex < searchKeywords.length) {
+            const keyword =
+                searchKeywords[nextKeywordIndex++];
+
+            const searchUrl =
+                API_BASE +
+                "/films/search?keyword=" +
+                encodeURIComponent(keyword) +
+                "&page=1";
+
+            let timeoutHandle = null;
+
+            try {
+                console.log(
+                    "[NGUONC CLIENT] SEARCH:",
+                    keyword
+                );
+
+                const timeoutPromise = new Promise(resolve => {
+                    timeoutHandle = setTimeout(
+                        () => resolve(null),
+                        7000
+                    );
+                });
+
+                const response = await Promise.race([
+                    fetch(
+                        searchUrl,
+                        {
+                            method: "GET",
+                            headers: {
+                                "Accept": "application/json"
+                            },
+                            cache: "no-store"
+                        }
+                    ),
+                    timeoutPromise
+                ]);
+
+                if (!response) {
+                    throw new Error("Search timeout 7s");
+                }
+
+                if (!response.ok) {
+                    console.warn(
+                        "[NGUONC CLIENT] SEARCH FAILED:",
+                        keyword,
+                        response.status
+                    );
+
+                    continue;
+                }
+
+                const data = await response.json();
+
+                let items = [];
+
+                if (Array.isArray(data?.items)) {
+                    items = data.items;
+                } else if (Array.isArray(data?.data)) {
+                    items = data.data;
+                } else if (
+                    Array.isArray(data?.data?.items)
+                ) {
+                    items = data.data.items;
+                }
+
+                console.log(
+                    "[NGUONC CLIENT] SEARCH RESULT:",
+                    keyword,
+                    items.length
+                );
+
+                for (const item of items) {
+                    if (!item || typeof item !== "object") {
+                        continue;
+                    }
+
+                    allItems.push({
+                        ...item,
+                        __movinaMatchedKeywords: [
+                            keyword
+                        ]
+                    });
+                }
+
+            } catch (error) {
+                console.warn(
+                    "[NGUONC CLIENT] SEARCH ERROR:",
+                    keyword,
+                    error?.message || error
+                );
+
+            } finally {
+                if (timeoutHandle) {
+                    clearTimeout(timeoutHandle);
+                }
+            }
+        }
+    }
+
+    const workerCount = Math.min(
+        3,
+        searchKeywords.length
+    );
+
+    await Promise.all(
+        Array.from(
+            { length: workerCount },
+            () => searchWorker()
+        )
+    );
+
+    // -------------------------------------------------
+    // DEDUPLICATE + MERGE SEARCH PROVENANCE
+    // -------------------------------------------------
+
+    const unique = [];
+    const byKey = new Map();
+
+    for (const item of allItems) {
+        const slug = String(
+            item?.slug || ""
+        ).trim();
 
         const key =
             slug ||
-            JSON.stringify(
-                item
-            );
+            JSON.stringify(item);
 
-        if (
-            seen.has(key)
-        ) {
+        const existing = byKey.get(key);
+
+        if (existing) {
+            const mergedKeywords = [
+                ...new Set([
+                    ...(existing.__movinaMatchedKeywords || []),
+                    ...(item.__movinaMatchedKeywords || [])
+                ])
+            ];
+
+            existing.__movinaMatchedKeywords =
+                mergedKeywords;
+
             continue;
         }
 
-        seen.add(key);
+        const storedItem = {
+            ...item,
+            __movinaMatchedKeywords: [
+                ...(item.__movinaMatchedKeywords || [])
+            ]
+        };
 
-        unique.push(
-            item
-        );
+        byKey.set(key, storedItem);
+        unique.push(storedItem);
     }
 
     console.log(
         "[NGUONC CLIENT] TOTAL UNIQUE RESULTS:",
         unique.length
+    );
+
+    console.log(
+        "[NGUONC CLIENT] SEARCH PROVENANCE:",
+        unique.map(item => ({
+            name: item?.name,
+            origin_name:
+                item?.origin_name ||
+                item?.original_name,
+            year:
+                item?.year ||
+                item?.release_year ||
+                item?.releaseYear,
+            type:
+                item?.type ||
+                item?.movie_type,
+            matchedKeywords:
+                item?.__movinaMatchedKeywords
+        }))
     );
 
     return unique;
@@ -44233,18 +53564,18 @@ async function startNguonC() {
         "Đang tìm: " +
         MOVIE_TITLE;
 
-    const items =
-        await searchNguonC();
+const items =
+    await searchNguonC();
 
-    if (
-        !items.length
-    ) {
-
-        throw new Error(
-            "NguonC không trả về kết quả."
-        );
-
-    }
+if (!items.length) {
+    console.warn(
+        "[NGUONC CLIENT] SEARCH EMPTY — TRY SLUG FALLBACK:",
+        {
+            title: MOVIE_TITLE,
+            aliases: MOVIE_TITLE_VARIANTS
+        }
+    );
+}
 
     const ranked =
         items
@@ -44307,148 +53638,812 @@ async function startNguonC() {
         )
     );
 
-    // =====================================================
-// CHỌN PHIM NGUONC
 // =====================================================
-// Tên phim là tiêu chí chính.
-// Năm chỉ dùng để ưu tiên phiên bản đúng năm.
-// Không loại bỏ phim chỉ vì NguonC thiếu/khác year.
+// CHỌN PHIM NGUONC — SEARCH + DETAIL IDENTITY
 // =====================================================
 
 let selectedEntry = null;
 let selectedDetail = null;
 
+console.log(
+    "[NGUONC CLIENT] RANKED CANDIDATES:",
+    ranked.slice(0, 15).map(entry => ({
+        name: entry.item?.name,
+        origin_name:
+            entry.item?.origin_name ||
+            entry.item?.original_name,
+        year:
+            entry.item?.year ||
+            entry.item?.release_year ||
+            entry.item?.releaseYear,
+        type:
+            entry.item?.type ||
+            entry.item?.movie_type,
+        matchedKeywords:
+            entry.item?.__movinaMatchedKeywords,
+        slug: entry.item?.slug,
+        score: entry.score
+    }))
+);
+
 // -----------------------------------------------------
-// 1. ƯU TIÊN KẾT QUẢ ĐÚNG NĂM
+// HÀM ĐỌC METADATA TỪ SEARCH VÀ DETAIL
 // -----------------------------------------------------
 
-if (MOVIE_YEAR > 0) {
-
-    selectedEntry =
-        ranked.find(function (entry) {
-
-            const item =
-                entry.item || {};
-
-            const itemYear =
-                Number(
-                    item?.year ||
-                    item?.release_year ||
-                    item?.releaseYear ||
-                    0
-                );
-
-            const rawName =
-                String(
-                    item?.name ||
-                    ""
-                ).trim();
-
-            const yearMatch =
-                rawName.match(
-                    /\((19|20)[0-9]{2}\)/
-                );
-
-            let nameYear = 0;
-
-            if (yearMatch) {
-                nameYear =
-                    Number(
-                        yearMatch[0].replace(
-                            /[^0-9]/g,
-                            ""
-                        )
-                    );
-            }
-
-            if (
-                itemYear === MOVIE_YEAR ||
-                nameYear === MOVIE_YEAR
-            ) {
-
-                console.log(
-                    "[NGUONC CLIENT] EXACT YEAR MATCH:",
-                    {
-                        name: rawName,
-                        apiYear: itemYear,
-                        nameYear: nameYear,
-                        targetYear: MOVIE_YEAR
-                    }
-                );
-
-                return true;
-            }
-
-            return false;
-        });
-
-    console.log(
-        "[NGUONC CLIENT] SELECTED BY YEAR:",
-        selectedEntry?.item
-            ? {
-                name: selectedEntry.item.name,
-                origin_name:
-                    selectedEntry.item.origin_name ||
-                    selectedEntry.item.original_name,
-                year:
-                    selectedEntry.item.year ||
-                    selectedEntry.item.release_year ||
-                    selectedEntry.item.releaseYear,
-                slug: selectedEntry.item.slug
-            }
-            : null
+function getNguonCDetailMovie(detail) {
+    return (
+        detail?.movie ||
+        detail?.data?.movie ||
+        detail?.data?.item ||
+        detail?.data ||
+        detail?.item ||
+        detail ||
+        {}
     );
 }
 
-// -----------------------------------------------------
-// 2. KHÔNG CÓ BẢN ĐÚNG NĂM
-// -----------------------------------------------------
-// Không báo lỗi.
-// Dùng kết quả phù hợp nhất theo TITLE SCORE.
-// -----------------------------------------------------
+function getNguonCIdentity(item, detail) {
+    const movie = getNguonCDetailMovie(detail);
 
-if (!selectedEntry) {
+    const rawTitles = [
+        item?.name,
+        item?.origin_name,
+        item?.original_name,
+        item?.title,
+        item?.english_name,
 
-    selectedEntry =
-        ranked.find(function (entry) {
+        movie?.name,
+        movie?.origin_name,
+        movie?.original_name,
+        movie?.title,
+        movie?.english_name
+    ]
+        .map(value => String(value || "").trim())
+        .filter(Boolean);
 
-            const item =
-                entry.item || {};
+    const normalizedTitles = [
+        ...new Set(
+            rawTitles
+                .map(normalizeIdentityTitle)
+                .filter(Boolean)
+        )
+    ];
 
-            return Boolean(
-                item?.slug
+    let year = Number(
+        movie?.year ||
+        movie?.release_year ||
+        movie?.releaseYear ||
+        item?.year ||
+        item?.release_year ||
+        item?.releaseYear ||
+        0
+    );
+
+    if (!year) {
+        for (const title of rawTitles) {
+            const match = title.match(
+                /(?:19|20)[0-9]{2}/
             );
 
-        }) || null;
-
-    console.log(
-        "[NGUONC CLIENT] FALLBACK BY TITLE:",
-        selectedEntry?.item
-            ? {
-                name: selectedEntry.item.name,
-                origin_name:
-                    selectedEntry.item.origin_name ||
-                    selectedEntry.item.original_name,
-                year:
-                    selectedEntry.item.year ||
-                    selectedEntry.item.release_year ||
-                    selectedEntry.item.releaseYear,
-                slug: selectedEntry.item.slug
+            if (match) {
+                year = Number(match[0]);
+                break;
             }
-            : null
+        }
+    }    const rawTypeValues = [
+        movie?.type,
+        movie?.movie_type,
+        movie?.movieType,
+        movie?.content_type,
+        movie?.category,
+        movie?.kind,
+
+        item?.type,
+        item?.movie_type,
+        item?.movieType,
+        item?.content_type,
+        item?.category,
+        item?.kind
+    ];
+
+    const typeValues = rawTypeValues.flatMap(value => {
+        if (value === null || value === undefined) {
+            return [];
+        }
+
+        if (
+            typeof value === "string" ||
+            typeof value === "number"
+        ) {
+            return [String(value)];
+        }
+
+        if (Array.isArray(value)) {
+            return value
+                .filter(v =>
+                    typeof v === "string" ||
+                    typeof v === "number"
+                )
+                .map(String);
+        }
+
+        if (typeof value === "object") {
+            return Object.values(value)
+                .filter(v =>
+                    typeof v === "string" ||
+                    typeof v === "number"
+                )
+                .map(String);
+        }
+
+        return [];
+    })
+        .map(value => value.trim().toLowerCase())
+        .filter(Boolean);
+
+    const type = typeValues.join(" ");
+
+    return {
+        movie,
+        rawTitles,
+        normalizedTitles,
+        year,
+                type,
+        typeValues
+    };
+}
+
+// -----------------------------------------------------
+// KIỂM TRA TÊN PHIM
+// -----------------------------------------------------
+
+function nguoncHasTitleMatch(identity) {
+    const targets = MOVIE_TITLE_VARIANTS
+        .map(normalizeNguonCSeriesTitle)
+        .filter(Boolean);
+
+    const candidates = (identity.rawTitles || [])
+        .map(normalizeNguonCSeriesTitle)
+        .filter(Boolean);
+
+    return targets.some(target =>
+        candidates.some(candidate =>
+            candidate === target ||
+            (
+                target.length >= 5 &&
+                candidate.length >= 5 &&
+                (
+                    candidate.includes(target) ||
+                    target.includes(candidate)
+                )
+            )
+        )
     );
 }
 
 // -----------------------------------------------------
-// 3. HOÀN TOÀN KHÔNG CÓ KẾT QUẢ
+// KIỂM TRA LOẠI PHIM
+// -----------------------------------------------------
+
+function nguoncHasTypeConflict(identity) {
+    const normalizeTypeText = value =>
+        String(value || "")
+            .toLowerCase()
+            .normalize("NFD")
+            .replace(/[\u0300-\u036f]/g, "")
+            .replace(/đ/g, "d");
+
+    const typeText = normalizeTypeText([
+        identity?.type,
+        ...(identity?.typeValues || [])
+    ].join(" "));
+
+    const titleText = normalizeTypeText(
+        (identity?.rawTitles || []).join(" ")
+    );
+
+    const isSeries =
+        /\b(series|serial|tv series|phim bo|truyen hinh)\b/
+            .test(typeText);
+
+    const isMovie =
+        /\b(movie|single|feature film|theatrical film|phim le|phim dien anh)\b/
+            .test(typeText);
+
+    // Nhận diện phim lẻ ngay trong tên ứng viên.
+    // Ví dụ: Naruto Movie 1.
+    const explicitMovieTitle =
+        /\b(movie|feature film|theatrical film)\b/.test(titleText) ||
+        /\b(phim le|phim dien anh)\b/.test(titleText);
+
+    if (STREAM_TYPE === "series") {
+        return isMovie || explicitMovieTitle;
+    }
+
+    if (STREAM_TYPE === "movie") {
+        return isSeries;
+    }
+
+    return false;
+}
+
+// -----------------------------------------------------
+// XÁC MINH ỨNG VIÊN BẰNG DETAIL API
+// -----------------------------------------------------
+
+
+// -----------------------------------------------------
+// [NGUONC-SEASON-SEARCH-02]
+// NHẬN DIỆN MÙA TỪ NHIỀU CÁCH VIẾT
+// -----------------------------------------------------
+
+function getNguonCSeasonHint(values) {
+    const patterns = [
+        /(?:\\bseason\\b|\\bmua\\b|\\bphan\\b|\\bpart\\b)\\s*[\\[(._-]*\\s*0*(\\d+)\\b/i,
+        /\\bS\\s*0*(\\d+)\\b/i,
+        /\\b0*(\\d+)(?:st|nd|rd|th)\\s+season\\b/i,
+        /\\b0*(\\d+)\\s*期/i
+    ];
+
+    for (const value of values || []) {
+        const text = String(value || "")
+            .normalize("NFD")
+            .replace(/[\\u0300-\\u036f]/g, "")
+            .replace(/đ/g, "d");
+
+        for (const pattern of patterns) {
+            const match = text.match(pattern);
+
+            if (match) {
+                const season = Number(match[1]);
+
+                if (season > 0 && season < 100) {
+                    return season;
+                }
+            }
+        }
+    }
+
+    return 0;
+}
+
+const requestedSeason =
+    Number(SEASON_NUMBER) || 0;
+
+const detailCandidates = ranked
+    .filter(entry =>
+        entry.score > -1000 &&
+        Boolean(entry.item?.slug)
+    )
+    .slice(0, 12)
+    .map(entry => {
+
+        const item = entry.item;
+
+        const itemSeason = getNguonCSeasonHint([
+            item?.name,
+            item?.origin_name,
+            item?.original_name,
+            item?.title,
+            item?.english_name,
+            item?.slug
+        ]);
+
+        // Mùa có thể được nhận diện từ chính từ khóa
+        // đã tạo ra kết quả tìm kiếm.
+        const keywordSeason = getNguonCSeasonHint(
+            item?.__movinaMatchedKeywords || []
+        );
+
+        const seasonHint =
+            itemSeason || keywordSeason;
+
+        let seasonPriority = 0;
+
+        if (requestedSeason > 1) {
+
+            if (seasonHint === requestedSeason) {
+                seasonPriority = 100000;
+
+            } else if (
+                seasonHint > 0 &&
+                seasonHint !== requestedSeason
+            ) {
+                seasonPriority = -100000;
+            }
+
+        }
+
+        return {
+            ...entry,
+            seasonHint,
+            itemSeason,
+            keywordSeason,
+            seasonPriority
+        };
+
+    })
+    .sort((a, b) =>
+        (b.seasonPriority - a.seasonPriority) ||
+        (b.score - a.score)
+    );
+
+console.log(
+    "[NGUONC CLIENT] SEASON-AWARE CANDIDATES:",
+    detailCandidates.map(entry => ({
+        name: entry.item?.name,
+        slug: entry.item?.slug,
+        requestedSeason,
+        itemSeason: entry.itemSeason,
+        keywordSeason: entry.keywordSeason,
+        detectedSeason: entry.seasonHint,
+        score: entry.score,
+        seasonPriority: entry.seasonPriority
+    }))
+);
+
+
+console.log(
+    "[NGUONC CLIENT] DETAIL CANDIDATES:",
+    detailCandidates.length
+);
+
+for (const entry of detailCandidates) {
+    const item = entry.item;
+
+    try {
+        console.log(
+            "[NGUONC CLIENT] VERIFY DETAIL:",
+            {
+                name: item?.name,
+                slug: item?.slug,
+                score: entry.score
+            }
+        );
+
+        const detail = await loadDetail(item.slug);
+
+        const identity = getNguonCIdentity(
+            item,
+            detail
+        );
+
+
+const matchedKeywords =
+    Array.isArray(item?.__movinaMatchedKeywords)
+        ? item.__movinaMatchedKeywords
+        : [];
+
+const detailSeasonHint = getNguonCSeasonHint([
+    item?.name,
+    item?.origin_name,
+    item?.original_name,
+    item?.title,
+    item?.english_name,
+    item?.slug,
+
+    identity.movie?.name,
+    identity.movie?.origin_name,
+    identity.movie?.original_name,
+    identity.movie?.title,
+    identity.movie?.english_name
+]);
+
+const keywordSeasonHint =
+    getNguonCSeasonHint(matchedKeywords);
+
+// Chỉ kế thừa mùa từ từ khóa nếu từ khóa đó
+// thực sự được tạo cho mùa đang yêu cầu.
+const verifiedKeywordSeason =
+    keywordSeasonHint === requestedSeason
+        ? keywordSeasonHint
+        : 0;
+
+const resolvedDetailSeason =
+    detailSeasonHint || verifiedKeywordSeason;
+
+if (
+    requestedSeason > 1 &&
+    resolvedDetailSeason > 0 &&
+    resolvedDetailSeason !== requestedSeason
+) {
+    console.warn(
+        "[NGUONC CLIENT] REJECT WRONG SEASON DETAIL:",
+        {
+            name: item?.name,
+            slug: item?.slug,
+            requestedSeason,
+            detailSeasonHint,
+            keywordSeasonHint
+        }
+    );
+
+    continue;
+}
+
+// Lưu mùa đã xác định để các tập không ghi mùa
+// có thể kế thừa thông tin từ trang Detail.
+detail.__movinaSeasonHint =
+    resolvedDetailSeason || 0;
+
+console.log(
+    "[NGUONC CLIENT] DETAIL SEASON RESOLVED:",
+    {
+        requestedSeason,
+        detailSeasonHint,
+        keywordSeasonHint,
+        resolvedDetailSeason
+    }
+);
+
+        const titleMatches =
+            nguoncHasTitleMatch(identity);
+
+
+const searchedByKnownAlias =
+    matchedKeywords.some(keyword =>
+        MOVIE_TITLE_VARIANTS.some(title =>
+            normalizeNguonCSeriesTitle(title) ===
+            normalizeNguonCSeriesTitle(keyword)
+        )
+    );
+
+const yearMatches =
+    EXPECTED_CONTENT_YEAR > 0 &&
+    identity.year > 0 &&
+    identity.year === EXPECTED_CONTENT_YEAR;
+
+// Trang Detail có ghi rõ mùa thì dùng năm của mùa.
+// Trang Detail là trang series gốc thì dùng năm phát hành
+// ban đầu của series, không dùng năm của mùa đang xem.
+
+const identityExpectedYear =
+    STREAM_TYPE === "series"
+        ? (
+            detailSeasonHint > 0
+                ? EXPECTED_CONTENT_YEAR
+                : MOVIE_YEAR
+        )
+        : EXPECTED_CONTENT_YEAR;
+
+const yearDifference =
+    identityExpectedYear > 0 && identity.year > 0
+        ? Math.abs(identity.year - identityExpectedYear)
+        : null;
+
+const yearConflicts =
+    yearDifference !== null &&
+    yearDifference >= 2;
+
+const typeConflicts =
+    nguoncHasTypeConflict(identity);
+
+if (yearConflicts || typeConflicts) {
+    console.log(
+        "[NGUONC CLIENT] REJECT IDENTITY CONFLICT:",
+        {
+            name: item?.name,
+            expectedYear: identityExpectedYear,
+            actualYear: identity.year,
+            yearDifference,
+            type: identity.type,
+            typeValues: identity.typeValues,
+            typeConflicts
+        }
+    );
+
+    continue;
+}
+
+
+// Phim lẻ:
+// Bắt buộc tên trang Detail phải khớp tên
+// hoặc một bí danh đã xác minh.
+//
+// Phim bộ:
+// Giữ cơ chế bí danh cũ để bảo toàn
+// khả năng tìm kiếm Naruto, Slime và các series.
+const identityAccepted =
+    titleMatches ||
+    (
+        STREAM_TYPE === "series" &&
+        searchedByKnownAlias
+    );
+
+
+console.log(
+    "[NGUONC CLIENT] IDENTITY CHECK:",
+    {
+        searchName: item?.name,
+        detailTitles: identity.rawTitles,
+        matchedKeywords,
+        searchedByKnownAlias,
+        titleMatches,
+        expectedYear: MOVIE_YEAR,
+        actualYear: identity.year,
+        yearDifference,
+        yearMatches,
+        yearConflicts,
+        type: identity.type,
+        typeConflicts,
+        accepted: identityAccepted
+    }
+);
+
+if (!identityAccepted) {
+            console.log(
+                "[NGUONC CLIENT] REJECT IDENTITY:",
+                {
+                    name: item?.name,
+                    detailTitles: identity.rawTitles,
+                    matchedKeywords,
+                    year: identity.year
+                }
+            );
+
+            continue;
+        }
+
+        selectedEntry = entry;
+        selectedDetail = detail;
+
+        console.log(
+            "[NGUONC CLIENT] IDENTITY ACCEPTED:",
+            {
+                name: item?.name,
+                detailTitles: identity.rawTitles,
+                expectedYear: MOVIE_YEAR,
+                actualYear: identity.year,
+                yearMatches,
+                type: identity.type,
+                titleMatches,
+                searchedByKnownAlias,
+                slug: item?.slug
+            }
+        );
+
+        break;
+
+    } catch (error) {
+        console.warn(
+            "[NGUONC CLIENT] DETAIL VERIFY FAILED:",
+            item?.slug,
+            error?.message || error
+        );
+    }
+}
+
+
+// -----------------------------------------------------
+// GENERIC SOURCE-SPECIFIC SLUG FALLBACK
+// Tạo ứng viên slug từ title và các alias.
+// Chỉ chạy sau khi Search + Detail thông thường thất bại.
+// Không chấp nhận chỉ dựa trên slug.
 // -----------------------------------------------------
 
 if (!selectedEntry) {
 
+    const fallbackSlugCandidates = [
+        ...new Set(
+            MOVIE_TITLE_VARIANTS
+                .map(title =>
+                    normalizeIdentityTitle(title)
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, "-")
+                        .replace(/^-+|-+$/g, "")
+                )
+                .filter(slug =>
+                    slug.length >= 3 &&
+                    /^[a-z0-9]+(?:-[a-z0-9]+)*$/.test(slug)
+                )
+        )
+    ].slice(0, 6);
+
+    const alreadyCheckedSlugs = new Set(
+        detailCandidates.map(entry =>
+            String(entry.item?.slug || "").trim()
+        )
+    );
+
+    console.log(
+        "[NGUONC CLIENT] GENERATED SLUG FALLBACKS:",
+        fallbackSlugCandidates
+    );
+
+    for (const slug of fallbackSlugCandidates) {
+
+        if (
+            selectedEntry ||
+            alreadyCheckedSlugs.has(slug)
+        ) {
+            continue;
+        }
+
+        try {
+            console.log(
+                "[NGUONC CLIENT] FALLBACK DETAIL:",
+                slug
+            );
+
+            const detail = await loadDetail(slug);
+
+            const identity = getNguonCIdentity(
+                { slug },
+                detail
+            );
+
+            // Chỉ cho phép tên trong Detail khớp chính xác
+            // với một tên/alias MOVINA đã cung cấp.
+            const targetTitles = MOVIE_TITLE_VARIANTS
+                .map(normalizeIdentityTitle)
+                .filter(Boolean);
+
+            const exactTitleMatch =
+                identity.normalizedTitles.some(candidate =>
+                    targetTitles.includes(candidate)
+                );
+
+            // Đọc năm kể cả khi NguonC ghi dạng 2004–2005.
+            const fallbackMovie =
+                getNguonCDetailMovie(detail);
+
+            const yearFields = [
+                fallbackMovie?.year,
+                fallbackMovie?.release_year,
+                fallbackMovie?.releaseYear,
+                ...identity.rawTitles
+            ];
+
+            let fallbackYear = 0;
+
+            for (const value of yearFields) {
+                const match = String(value || "").match(
+                    /(?:19|20)[0-9]{2}/
+                );
+
+                if (match) {
+                    fallbackYear = Number(match[0]);
+                    break;
+                }
+            }
+
+
+const yearAccepted =
+    EXPECTED_CONTENT_YEAR <= 0 ||
+    (
+        fallbackYear > 0 &&
+        Math.abs(
+            fallbackYear - EXPECTED_CONTENT_YEAR
+        ) <= 1
+    );
+
+
+            // Không nhận phim khác loại nếu Detail khai báo rõ.
+            const typeAccepted =
+                !nguoncHasTypeConflict(identity);
+
+            // Với phim bộ, Detail phải thực sự có danh sách tập.
+            const fallbackEpisodes =
+                fallbackMovie?.episodes ||
+                detail?.episodes ||
+                detail?.data?.episodes ||
+                [];
+
+            const hasEpisodeList =
+                Array.isArray(fallbackEpisodes) &&
+                fallbackEpisodes.some(server => {
+                    const serverItems =
+                        server?.items ||
+                        server?.server_data ||
+                        server?.list ||
+                        [];
+
+                    return (
+                        Array.isArray(serverItems) &&
+                        serverItems.length > 0
+                    );
+                });
+
+            const episodeStructureAccepted =
+                STREAM_TYPE !== "series" ||
+                hasEpisodeList;
+
+            const accepted =
+                exactTitleMatch &&
+                yearAccepted &&
+                typeAccepted &&
+                episodeStructureAccepted;
+
+            console.log(
+                "[NGUONC CLIENT] SLUG FALLBACK CHECK:",
+                {
+                    slug,
+                    detailTitles: identity.rawTitles,
+                    exactTitleMatch,
+                    expectedYear: EXPECTED_CONTENT_YEAR,
+                    actualYear: fallbackYear,
+                    yearAccepted,
+                    type: identity.type,
+                    typeAccepted,
+                    hasEpisodeList,
+                    accepted
+                }
+            );
+
+            if (!accepted) {
+                continue;
+            }
+
+            selectedEntry = {
+                item: {
+                    slug,
+                    name:
+                        fallbackMovie?.name ||
+                        fallbackMovie?.origin_name ||
+                        identity.rawTitles[0] ||
+                        slug,
+                    __movinaSlugFallback: true
+                },
+                score: 2500
+            };
+
+            selectedDetail = detail;
+
+            console.log(
+                "[NGUONC CLIENT] SLUG FALLBACK ACCEPTED:",
+                {
+                    slug,
+                    title: identity.rawTitles,
+                    year: fallbackYear
+                }
+            );
+
+            break;
+
+        } catch (error) {
+            console.warn(
+                "[NGUONC CLIENT] SLUG FALLBACK FAILED:",
+                slug,
+                error?.message || error
+            );
+        }
+    }
+}
+
+
+// -----------------------------------------------------
+// KHÔNG TỰ Ý CHỌN PHIM NẾU KHÔNG XÁC MINH ĐƯỢC
+// -----------------------------------------------------
+
+if (!selectedEntry) {
+    console.warn(
+        "[NGUONC CLIENT] IDENTITY REJECTED:",
+        {
+            title: MOVIE_TITLE,
+            aliases: MOVIE_TITLE_VARIANTS,
+            year: MOVIE_YEAR,
+            type: STREAM_TYPE,
+            checked: detailCandidates.length
+        }
+    );
+
     throw new Error(
-        "NguonC có kết quả nhưng không tìm được phim phù hợp."
+        "Đã tìm thấy kết quả trên NguonC nhưng không xác minh được đúng phim, năm hoặc loại phim. MOVINA đã từ chối chọn phim gần giống để tránh phát nhầm."
     );
 }
+
+console.log(
+    "[NGUONC CLIENT] SELECTED VERIFIED:",
+    {
+        name: selectedEntry.item?.name,
+        origin_name:
+            selectedEntry.item?.origin_name ||
+            selectedEntry.item?.original_name,
+        slug: selectedEntry.item?.slug,
+        score: selectedEntry.score,
+        detailLoaded: Boolean(selectedDetail)
+    }
+);
 
 const selected =
     selectedEntry?.item ||
@@ -44578,6 +54573,163 @@ startNguonC()
 </script>
 
 </body>
+</html>
+        `);
+
+    }
+);
+
+/* ============================================================
+   [ROUTE-010] [PROVIDERS: PHIMHDCS] STREAMC EMBED PLAYER
+   ============================================================ */
+// Nhận URL StreamC đã được PhimHDCS giải mã.
+// Không gọi lại PhimHDCS.
+// Không tìm phim lại.
+// Không giải mã lại server.
+// Chỉ nhúng player StreamC bằng iframe.
+// ============================================================
+
+app.get(
+    "/phimhdcs-player",
+    function (req, res) {
+
+        res.setHeader(
+            "Content-Type",
+            "text/html; charset=utf-8"
+        );
+
+        res.setHeader(
+            "Cache-Control",
+            "no-store"
+        );
+
+        const rawEmbedUrl =
+            String(
+                req.query.url || ""
+            ).trim();
+
+        let embedUrl = "";
+
+        try {
+
+            const parsed =
+                new URL(
+                    rawEmbedUrl
+                );
+
+            const hostname =
+                parsed.hostname.toLowerCase();
+
+const isStreamCHost =
+    hostname === "streamc.xyz" ||
+    hostname.endsWith(".streamc.xyz");
+
+const isNcSharePlayer =
+    hostname === "vip.opstream16.com" &&
+    /^\/share(?:\/|$)/i.test(parsed.pathname);
+
+if (
+    parsed.protocol !== "https:" ||
+    (!isStreamCHost && !isNcSharePlayer)
+) {
+
+                return res
+                    .status(400)
+                    .send(
+                        "Invalid StreamC embed URL."
+                    );
+
+            }
+
+            embedUrl =
+                parsed.href;
+
+        } catch (e) {
+
+            return res
+                .status(400)
+                .send(
+                    "Invalid or missing StreamC URL."
+                );
+
+        }
+
+        // Escape URL trước khi đưa vào HTML attribute.
+        const safeEmbedUrl =
+            embedUrl
+                .replace(/&/g, "&amp;")
+                .replace(/"/g, "&quot;")
+                .replace(/</g, "&lt;")
+                .replace(/>/g, "&gt;");
+
+        console.log(
+            "[PHIMHDCS PLAYER] OPEN STREAMC:",
+            embedUrl
+        );
+
+        res.send(`
+<!DOCTYPE html>
+<html lang="vi">
+
+<head>
+
+<meta charset="UTF-8">
+
+<meta
+    name="viewport"
+    content="width=device-width, initial-scale=1.0"
+>
+
+<title>PhimHDCS Player</title>
+
+<style>
+
+html,
+body {
+
+    margin: 0;
+    padding: 0;
+
+    width: 100%;
+    height: 100%;
+
+    overflow: hidden;
+
+    background: #000;
+
+}
+
+#player {
+
+    position: fixed;
+
+    inset: 0;
+
+    width: 100%;
+    height: 100%;
+
+    border: 0;
+
+    background: #000;
+
+}
+
+</style>
+
+</head>
+
+<body>
+
+<iframe
+    id="player"
+    src="${safeEmbedUrl}"
+    title="PhimHDCS StreamC Player"
+    allow="autoplay; fullscreen; encrypted-media; picture-in-picture"
+    allowfullscreen
+></iframe>
+
+</body>
+
 </html>
         `);
 
@@ -46120,41 +56272,6 @@ app.get(
                 "→",
                 rewrittenText.length
             );
-
-
-            // -------------------------------------------------
-            // DEBUG FIRST LINES
-            // -------------------------------------------------
-
-            const outputLines =
-                rewrittenText
-                    .split("\n");
-
-
-            console.log(
-                "[VSMOV HLS PROXY] OUTPUT:",
-                outputLines
-                    .slice(
-                        0,
-                        14
-                    )
-                    .join("\n")
-            );
-
-
-            // -------------------------------------------------
-            // DEBUG LAST LINES
-            // -------------------------------------------------
-
-            console.log(
-                "[VSMOV HLS PROXY] OUTPUT TAIL:",
-                outputLines
-                    .slice(
-                        -6
-                    )
-                    .join("\n")
-            );
-
 
             // -------------------------------------------------
             // FINAL VALIDATION
@@ -49075,24 +59192,118 @@ app.get(
     }
 );
 
+
 // ============================================================
-// [PX-004] [PROVIDERS: PHIMLONGTIENG] HLS VIDEO INTERCEPTOR
+// [PX-004.00] [PROVIDERS: PHIMLONGTIENG]
+// ORIGINAL CLOUDSTREAM BYTE ALIGNMENT
 //
-// Android Provider:
-//     M3U8
-//       ↓
-//     VideoInterceptor
-//       ↓
-//     upstream server
+// Port chính xác InterceptorUtilKt.skipByteError()
 //
-// Vercel:
-//     Stremio
-//       ↓
-//     /phimlongtieng/hls
-//       ↓
-//     upstream M3U8 / segment
+// MPEG-TS packet: 188 bytes
+// Sync byte: 0x47
 //
+// Chỉ áp dụng cho CDN mà Smali chỉ định.
+// Không ảnh hưởng provider khác.
 // ============================================================
+
+function isPltByteTransformUrl(value) {
+
+    try {
+
+        const parsed =
+            value instanceof URL
+                ? value
+                : new URL(String(value || ""));
+
+        const host =
+            parsed.hostname.toLowerCase();
+
+        const isIbyteImg =
+            host === "ibyteimg.com" ||
+            host.endsWith(".ibyteimg.com");
+
+        const isTikTokCdn =
+            host.includes("tiktokcdn.");
+
+        const isTickTokCdn =
+            host === "cdn-ticktok.com" ||
+            host.endsWith(".cdn-ticktok.com");
+
+        const isCloudbetaSegment =
+            (
+                host === "cloudbeta.win" ||
+                host.endsWith(".cloudbeta.win")
+            ) &&
+            /segment/i.test(parsed.href);
+
+        return (
+            isIbyteImg ||
+            isTikTokCdn ||
+            isTickTokCdn ||
+            isCloudbetaSegment
+        );
+
+    } catch (_) {
+
+        return false;
+
+    }
+
+}
+
+
+// ============================================================
+// PORT: InterceptorUtilKt.skipByteError()
+// ============================================================
+
+function phimLongTiengSkipByteError(input) {
+
+    const bytes =
+        Buffer.isBuffer(input)
+            ? input
+            : Buffer.from(input || []);
+
+    const TS_PACKET_SIZE = 188;
+    const TS_SYNC_BYTE = 0x47;
+
+    let skipIndex = -1;
+
+    for (
+        let i = 0;
+        i + TS_PACKET_SIZE < bytes.length;
+        i++
+    ) {
+
+        if (
+            bytes[i] === TS_SYNC_BYTE &&
+            bytes[i + TS_PACKET_SIZE] === TS_SYNC_BYTE
+        ) {
+
+            skipIndex = i;
+
+            break;
+
+        }
+
+    }
+
+    const modifiedBytes =
+        skipIndex > 0
+            ? bytes.subarray(skipIndex)
+            : bytes;
+
+    return {
+
+        buffer: modifiedBytes,
+
+        offset: skipIndex,
+
+        syncFound: skipIndex >= 0
+
+    };
+
+}
+
 
 // ============================================================
 // [PX-004.01] [PROVIDERS: PHIMLONGTIENG] HLS HEAD CHECK
@@ -49182,7 +59393,7 @@ app.get(
             // Tránh biến endpoint này thành open proxy.
             // =================================================
 
-            const is1PhimHost =
+const is1PhimHost =
     /^(?:www\.)?1phim\d+\.com$/i.test(hostname);
 
 const is8PhimHost =
@@ -49191,18 +59402,27 @@ const is8PhimHost =
 const isRophimHost =
     /^player\.rophim12\.com$/i.test(hostname);
 
+const isFbcdmHost =
+    /^(?:www\.)?fbcdm\.net$/i.test(hostname);
+
 const isCloudbetaHost =
     /^api\.cloudbeta\.win$/i.test(hostname);
 
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(hostname);
 
+// Nhận diện CDN cần byte alignment.
+const isByteTransformRequest =
+    isPltByteTransformUrl(targetUrl.href);
+
 const allowedHost =
     is1PhimHost ||
     is8PhimHost ||
     isRophimHost ||
+    isFbcdmHost ||
     isCloudbetaHost ||
-    isCbPlayHost;
+    isCbPlayHost ||
+    isByteTransformRequest;
 
             if (!allowedHost) {
 
@@ -49222,16 +59442,44 @@ const allowedHost =
 
             let referer;
 
-            if (isCbPlayHost) {
+if (isCbPlayHost) {
 
-                referer = hostname.endsWith(".live")
-                    ? "https://play.cbplay.live/"
-                    : "https://play.cbplay.cc/";
+    referer =
+        hostname.endsWith(".live")
+            ? "https://play.cbplay.live/"
+            : "https://play.cbplay.cc/";
 
-            } else {
+} else {
 
-                referer = targetUrl.origin + "/";
-            }
+    // Giữ Referer gốc do provider cung cấp.
+    try {
+
+        const suppliedReferer =
+            new URL(
+                String(req.query?.referer || "").trim()
+            );
+
+        if (
+            suppliedReferer.protocol === "https:" &&
+            !suppliedReferer.username &&
+            !suppliedReferer.password
+        ) {
+
+            referer =
+                suppliedReferer.href;
+
+        }
+
+    } catch (_) {}
+
+    if (!referer) {
+
+        referer =
+            targetUrl.origin + "/";
+
+    }
+
+}
 
             // =================================================
             // USER AGENT
@@ -49267,11 +59515,27 @@ const allowedHost =
 
             };
 
-            if (req.headers.range) {
+// =================================================
+// RANGE
+//
+// Playlist M3U8 phải tải đầy đủ.
+// Chỉ chuyển tiếp Range cho video / segment.
+// =================================================
 
-                requestHeaders.Range =
-                    req.headers.range;
-            }
+const isPlaylistRequest =
+    /\.m3u8(?:$|[?#])/i.test(
+        targetUrl.href
+    );
+
+if (
+    req.headers.range &&
+    !isPlaylistRequest &&
+    !isByteTransformRequest
+) {
+
+    requestHeaders.Range =
+        req.headers.range;
+}
 
             console.log(
                 "[PLT PROXY] REQUEST:"
@@ -49457,12 +59721,14 @@ if (isM3U8) {
                             absolute.hostname
                                 .toLowerCase();
 
-                        const childAllowed =
-    /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
-    /^www\.8phim1\.com$/i.test(childHost) ||
-    /^player\.rophim12\.com$/i.test(childHost) ||
-    /^api\.cloudbeta\.win$/i.test(childHost) ||
-    /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost);
+  const childAllowed =
+     /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
+     /^www\.8phim1\.com$/i.test(childHost) ||
+     /^player\.rophim12\.com$/i.test(childHost) ||
+     /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
+     /^api\.cloudbeta\.win$/i.test(childHost) ||
+     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
+     isPltByteTransformUrl(absolute.href);
 
                         if (
                             !childAllowed
@@ -49471,12 +59737,12 @@ if (isM3U8) {
                             return absolute.href;
                         }
 
-                        return (
-                            "/phimlongtieng/hls?url=" +
-                            encodeURIComponent(
-                                absolute.href
-                            )
-                        );
+return (
+    "/phimlongtieng/hls?url=" +
+    encodeURIComponent(absolute.href) +
+    "&referer=" +
+    encodeURIComponent(referer)
+);
 
                     } catch (_) {
 
@@ -49547,9 +59813,11 @@ if (isM3U8) {
                 // RESPONSE
                 // =================================================
 
-                res.status(
-                    upstream.status
-                );
+res.status(
+    isM3U8
+        ? 200
+        : upstream.status
+);
 
                 res.setHeader(
                     "Content-Type",
@@ -49576,68 +59844,1123 @@ if (isM3U8) {
                 );
             }
 
-            // =================================================
-            // VIDEO / TS / BINARY
-            //
-            // Ví dụ:
-            //
-            // .ts
-            // .aac
-            // .mp4
-            // key.bin
-            //
-            // Không rewrite.
-            // Chỉ relay binary về Stremio.
-            // =================================================
 
-            const buffer =
-                Buffer.from(
-                    await upstream.arrayBuffer()
-                );
+// ============================================================
+// VIDEO / TS / BINARY
+//
+// PLT:
+// CDN response
+//      ↓
+// skipByteError()
+//      ↓
+// MPEG-TS alignment
+//      ↓
+// TV / VLC
+//
+// Các provider khác không sử dụng block này.
+// ============================================================
 
-            // =================================================
-            // COPY MỘT SỐ RESPONSE HEADERS
-            // =================================================
+const sourceBuffer =
+    Buffer.from(
+        await upstream.arrayBuffer()
+    );
 
-            const responseContentType =
-                upstream.headers.get(
-                    "content-type"
-                );
+let outputBuffer =
+    sourceBuffer;
+
+
+// ============================================================
+// PHIMLONGTIENG ORIGINAL BYTE TRANSFORM
+// ============================================================
+
+if (isByteTransformRequest) {
+
+    const aligned =
+        phimLongTiengSkipByteError(
+            sourceBuffer
+        );
+
+    console.log(
+        "[PLT BYTE TRANSFORM] ALIGN:",
+        {
+            host: hostname,
+
+            inputBytes:
+                sourceBuffer.length,
+
+            outputBytes:
+                aligned.buffer.length,
+
+            offset:
+                aligned.offset,
+
+            syncFound:
+                aligned.syncFound,
+
+            firstByte:
+                aligned.buffer.length
+                    ? aligned.buffer[0]
+                    : null
+        }
+    );
+
+    if (aligned.syncFound) {
+
+        outputBuffer =
+            aligned.buffer;
+
+        // Đã xác định được MPEG-TS.
+        // Không giữ MIME image của CDN.
+        res.status(200);
+
+        res.setHeader(
+            "Content-Type",
+            "video/mp2t"
+        );
+
+        res.setHeader(
+            "Content-Length",
+            outputBuffer.length
+        );
+
+        res.setHeader(
+            "Cache-Control",
+            "no-store"
+        );
+
+        res.setHeader(
+            "Access-Control-Allow-Origin",
+            "*"
+        );
+
+        res.setHeader(
+            "Access-Control-Allow-Headers",
+            "*"
+        );
+
+        console.log(
+            "[PLT BYTE TRANSFORM] MPEG-TS READY:",
+            {
+                bytes: outputBuffer.length,
+                removedPrefix: aligned.offset,
+                mime: "video/mp2t"
+            }
+        );
+
+        return res.send(
+            outputBuffer
+        );
+
+    }
+
+    console.log(
+        "[PLT BYTE TRANSFORM] NO TS SYNC FOUND - KEEP ORIGINAL"
+    );
+
+}
+
+
+// ============================================================
+// NORMAL BINARY RESPONSE
+//
+// Giữ nguyên cách relay đối với các nguồn khác.
+// ============================================================
+
+const responseContentType =
+    upstream.headers.get(
+        "content-type"
+    );
+
+if (responseContentType) {
+
+    res.setHeader(
+        "Content-Type",
+        responseContentType
+    );
+
+}
+
+const contentLength =
+    upstream.headers.get(
+        "content-length"
+    );
+
+if (contentLength) {
+
+    res.setHeader(
+        "Content-Length",
+        contentLength
+    );
+
+}
+
+const contentRange =
+    upstream.headers.get(
+        "content-range"
+    );
+
+if (contentRange) {
+
+    res.setHeader(
+        "Content-Range",
+        contentRange
+    );
+
+}
+
+const acceptRanges =
+    upstream.headers.get(
+        "accept-ranges"
+    );
+
+if (acceptRanges) {
+
+    res.setHeader(
+        "Accept-Ranges",
+        acceptRanges
+    );
+
+}
+
+res.setHeader(
+    "Cache-Control",
+    "no-store"
+);
+
+res.setHeader(
+    "Access-Control-Allow-Origin",
+    "*"
+);
+
+res.setHeader(
+    "Access-Control-Allow-Headers",
+    "*"
+);
+
+return res
+    .status(upstream.status)
+    .send(outputBuffer);
+
+
+        } catch (e) {
+
+            console.log(
+                "[PLT PROXY] ERROR:",
+                e?.message ||
+                e
+            );
 
             if (
-                responseContentType
+                !res.headersSent
             ) {
 
-                res.setHeader(
-                    "Content-Type",
-                    responseContentType
+                return res
+                    .status(502)
+                    .send(
+                        "PhimLongTieng proxy error"
+                    );
+            }
+        }
+    }
+);
+
+// ============================================================
+// [RES-PHIMHDCS-FHDC-003] PNG CARRIER -> MPEG-TS
+// Port từ PhimHDCProvider.unwrapPngPayloadToTs()
+// ============================================================
+
+function phimhdcsFhdcUnwrapPngPayloadToTs(input) {
+
+    const zlib = require("zlib");
+
+    const body =
+        Buffer.isBuffer(input)
+            ? input
+            : Buffer.from(input || []);
+
+    const pngSignature = Buffer.from([
+        0x89, 0x50, 0x4e, 0x47,
+        0x0d, 0x0a, 0x1a, 0x0a
+    ]);
+
+    if (
+        body.length < 16 ||
+        !body.subarray(0, 8).equals(pngSignature)
+    ) {
+        return null;
+    }
+
+    const parts = [];
+
+    let offset = 8;
+
+    while (offset + 12 <= body.length) {
+
+        const chunkLength =
+            body.readUInt32BE(offset);
+
+        const chunkType =
+            body.toString(
+                "ascii",
+                offset + 4,
+                offset + 8
+            );
+
+        const dataStart = offset + 8;
+        const dataEnd = dataStart + chunkLength;
+
+        if (
+            chunkLength > body.length ||
+            dataEnd + 4 > body.length
+        ) {
+            break;
+        }
+
+        if (chunkType === "iTXt") {
+
+            let p = dataStart;
+
+            const keywordEnd =
+                body.indexOf(0, p);
+
+            if (
+                keywordEnd >= 0 &&
+                keywordEnd < dataEnd
+            ) {
+
+                const keyword =
+                    body.toString(
+                        "utf8",
+                        p,
+                        keywordEnd
+                    );
+
+                if (keyword.startsWith("payload-")) {
+
+                    const rawIndex =
+                        keyword.substring(8);
+
+                    const parsedIndex =
+                        /^\d+$/.test(rawIndex)
+                            ? Number(rawIndex)
+                            : parts.length;
+
+                    p = keywordEnd + 1;
+
+                    if (p + 2 <= dataEnd) {
+
+                        const compressionFlag =
+                            body[p];
+
+                        p += 2;
+
+                        const languageEnd =
+                            body.indexOf(0, p);
+
+                        p =
+                            (
+                                languageEnd >= 0 &&
+                                languageEnd < dataEnd
+                                    ? languageEnd
+                                    : p
+                            ) + 1;
+
+                        const translatedEnd =
+                            body.indexOf(0, p);
+
+                        p =
+                            (
+                                translatedEnd >= 0 &&
+                                translatedEnd < dataEnd
+                                    ? translatedEnd
+                                    : p
+                            ) + 1;
+
+                        if (p < dataEnd) {
+
+                            const raw =
+                                body.subarray(
+                                    p,
+                                    dataEnd
+                                );
+
+                            let data = null;
+
+                            try {
+
+                                data =
+                                    compressionFlag === 1
+                                        ? zlib.inflateSync(raw)
+                                        : raw;
+
+                            } catch (_) {
+
+                                data = null;
+
+                            }
+
+                            if (data) {
+
+                                parts.push({
+                                    index: parsedIndex,
+                                    data
+                                });
+
+                            }
+
+                        }
+
+                    }
+
+                }
+
+            }
+
+        }
+
+        offset = dataEnd + 4;
+
+        if (chunkType === "IEND") {
+            break;
+        }
+
+    }
+
+    if (parts.length === 0) {
+        return null;
+    }
+
+    // Sắp xếp payload theo số thứ tự.
+    parts.sort(
+        (a, b) => a.index - b.index
+    );
+
+    // Nối toàn bộ mảnh sau khi giải nén.
+    const combined =
+        Buffer.concat(
+            parts.map(part => part.data)
+        );
+
+    // Bổ sung Base64 padding giống Smali.
+    const pad =
+        (4 - (combined.length % 4)) % 4;
+
+    const base64Buffer =
+        pad > 0
+            ? Buffer.concat([
+                combined,
+                Buffer.alloc(pad, 0x3d)
+            ])
+            : combined;
+
+    let decoded = null;
+
+    try {
+
+        decoded =
+            Buffer.from(
+                base64Buffer.toString("ascii"),
+                "base64"
+            );
+
+    } catch (_) {
+
+        decoded = null;
+
+    }
+
+    // Căn chỉnh MPEG-TS theo sync byte 0x47.
+    function alignTs(bytes) {
+
+        if (
+            !bytes ||
+            bytes.length < 564
+        ) {
+            return null;
+        }
+
+        function isAlignedAt(index) {
+
+            return (
+                bytes[index] === 0x47 &&
+                bytes[index + 188] === 0x47 &&
+                bytes[index + 376] === 0x47
+            );
+
+        }
+
+        if (isAlignedAt(0)) {
+            return bytes;
+        }
+
+        const limit =
+            Math.min(
+                bytes.length - 564,
+                4096
+            );
+
+        for (
+            let i = 1;
+            i <= limit;
+            i++
+        ) {
+
+            if (isAlignedAt(i)) {
+                return bytes.subarray(i);
+            }
+
+        }
+
+        return null;
+
+    }
+
+    return (
+        alignTs(decoded) ||
+        alignTs(combined)
+    );
+
+}
+
+// ============================================================
+// [PX-PHIMHDCS-FHDC-001] FHDC HLS PROXY
+// Master playlist -> child playlist -> key / map / segments.
+// Chỉ cho phép tài nguyên cùng origin FHDC đã resolve.
+// ============================================================
+
+function phimhdcsFhdcProxyUrl(
+    targetUrl,
+    origin,
+    referer
+) {
+    const parsedTarget = new URL(targetUrl);
+    const parsedOrigin = new URL(origin);
+
+    // Chỉ nhận HTTPS.
+    if (
+        parsedTarget.protocol !== "https:" ||
+        parsedOrigin.protocol !== "https:"
+    ) {
+        throw new Error(
+            "FHDC proxy requires HTTPS"
+        );
+    }
+
+    // Origin gốc phải thuộc hệ thống FHDC.
+    if (
+        !/(^|\.)phimhdc\.com$/i.test(
+            parsedOrigin.hostname
+        )
+    ) {
+        throw new Error(
+            "FHDC origin rejected"
+        );
+    }
+
+    // Cho phép CDN khác domain, nhưng không cho
+    // localhost hoặc địa chỉ IP trực tiếp.
+    const targetHost =
+        parsedTarget.hostname.toLowerCase();
+
+    const isIpAddress =
+        require("net").isIP(targetHost) !== 0;
+
+    if (
+        isIpAddress ||
+        !targetHost ||
+        targetHost === "localhost" ||
+        /\.(?:local|internal|localhost|test)$/i.test(
+            targetHost
+        ) ||
+        parsedTarget.username ||
+        parsedTarget.password
+    ) {
+        throw new Error(
+            "FHDC CDN host rejected"
+        );
+    }
+
+    return (
+        "/phimhdcs/fhdc/resource?url=" +
+        encodeURIComponent(parsedTarget.href) +
+        "&origin=" +
+        encodeURIComponent(parsedOrigin.origin) +
+        "&referer=" +
+        encodeURIComponent(referer)
+    );
+}
+
+function phimhdcsFhdcRewritePlaylist(
+    playlist,
+    playlistUrl,
+    origin,
+    referer
+) {
+    let rewritten = String(playlist || "");
+
+    rewritten = rewritten.replace(
+        /URI="([^"]+)"/gi,
+        (full, rawUri) => {
+            try {
+                if (/^(?:data:|skd:)/i.test(rawUri)) {
+                    return full;
+                }
+
+                const absolute = new URL(
+                    rawUri,
+                    playlistUrl
+                );
+
+                return (
+                    'URI="' +
+                    phimhdcsFhdcProxyUrl(
+                        absolute.href,
+                        origin,
+                        referer
+                    ) +
+                    '"'
+                );
+
+            } catch (error) {
+                console.log(
+                    "[PHIMHDCS][FHDC] URI REWRITE ERROR:",
+                    error.message
+                );
+
+                return full;
+            }
+        }
+    );
+
+    rewritten = rewritten
+        .split(/\r?\n/)
+        .map(line => {
+            const trimmed = line.trim();
+
+            if (
+                !trimmed ||
+                trimmed.startsWith("#") ||
+                /^(?:data:|skd:)/i.test(trimmed)
+            ) {
+                return line;
+            }
+
+            try {
+                const absolute = new URL(
+                    trimmed,
+                    playlistUrl
+                );
+
+                return phimhdcsFhdcProxyUrl(
+                    absolute.href,
+                    origin,
+                    referer
+                );
+
+            } catch (error) {
+                console.log(
+                    "[PHIMHDCS][FHDC] CHILD REWRITE ERROR:",
+                    error.message
+                );
+
+                return line;
+            }
+        })
+        .join("\n");
+
+    return rewritten;
+}
+
+// ------------------------------------------------------------
+// MASTER PLAYLIST
+// ------------------------------------------------------------
+
+// ============================================================
+// FHDC MASTER PLAYLIST SHORT CACHE
+// Chỉ cache playlist thành công trong 8 giây.
+// ============================================================
+
+const PHIMHDCS_FHDC_MASTER_CACHE =
+    new Map();
+
+const PHIMHDCS_FHDC_MASTER_CACHE_TTL =
+    8000;
+
+const PHIMHDCS_FHDC_MASTER_CACHE_MAX =
+    100;
+
+app.get(
+    "/phimhdcs/fhdc/master",
+    async (req, res) => {
+        try {
+            const playerUrl =
+                String(req.query?.url || "").trim();
+
+            const parentUrl =
+                String(req.query?.referer || "").trim();
+
+            if (!playerUrl) {
+                return res.status(400).send(
+                    "Missing FHDC player URL"
                 );
             }
 
-            const contentLength =
-                upstream.headers.get(
-                    "content-length"
+// ============================================================
+// FHDC MASTER CACHE HIT
+// ============================================================
+
+const masterCacheKey =
+    playerUrl + "\n" + parentUrl;
+
+const cachedMaster =
+    PHIMHDCS_FHDC_MASTER_CACHE.get(
+        masterCacheKey
+    );
+
+if (
+    cachedMaster &&
+    cachedMaster.expiresAt > Date.now()
+) {
+
+    console.log(
+        "[PHIMHDCS][FHDC] MASTER CACHE HIT"
+    );
+
+    res.setHeader(
+        "Content-Type",
+        "application/vnd.apple.mpegurl"
+    );
+
+    res.setHeader(
+        "Cache-Control",
+        "no-store"
+    );
+
+    res.setHeader(
+        "Access-Control-Allow-Origin",
+        "*"
+    );
+
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        "*"
+    );
+
+    return res
+        .status(200)
+        .send(cachedMaster.body);
+
+}
+
+if (cachedMaster) {
+    PHIMHDCS_FHDC_MASTER_CACHE.delete(
+        masterCacheKey
+    );
+}
+
+            console.log(
+                "[PHIMHDCS][FHDC PROXY] MASTER REQUEST:",
+                playerUrl
+            );
+
+            const result =
+                await phimhdcsResolveFhdcManifest(
+                    playerUrl,
+                    parentUrl
                 );
 
             if (
-                contentLength
+                !result.success ||
+                !result.manifest
             ) {
+                return res
+                    .status(502)
+                    .type("text/plain")
+                    .send(
+                        result.error ||
+                        "FHDC manifest resolution failed"
+                    );
+            }
+
+
+
+            // Tạo URL master ảo giống cơ chế phát trong Smali.
+            const syntheticMasterUrl = new URL(
+                "/video/" +
+                    encodeURIComponent(result.key) +
+                    "/master.m3u8?delivery=" +
+                    encodeURIComponent(result.delivery) +
+                    "&_=" +
+                    Date.now(),
+                result.baseUrl
+            ).href;
+
+            console.log(
+                "[PHIMHDCS][FHDC] SYNTHETIC MASTER:",
+                syntheticMasterUrl
+            );
+
+const rewritten =
+    phimhdcsFhdcRewritePlaylist(
+        result.manifest,
+        syntheticMasterUrl,
+        result.baseUrl,
+        result.referer
+    );
+
+// ============================================================
+// SAVE SUCCESSFUL FHDC MASTER
+// ============================================================
+
+if (
+    PHIMHDCS_FHDC_MASTER_CACHE.size >=
+    PHIMHDCS_FHDC_MASTER_CACHE_MAX
+) {
+
+    const oldestKey =
+        PHIMHDCS_FHDC_MASTER_CACHE.keys()
+            .next().value;
+
+    if (oldestKey) {
+        PHIMHDCS_FHDC_MASTER_CACHE.delete(
+            oldestKey
+        );
+    }
+
+}
+
+PHIMHDCS_FHDC_MASTER_CACHE.set(
+    masterCacheKey,
+    {
+        body: rewritten,
+        expiresAt:
+            Date.now() +
+            PHIMHDCS_FHDC_MASTER_CACHE_TTL
+    }
+);
+
+            res.setHeader(
+                "Content-Type",
+                "application/vnd.apple.mpegurl"
+            );
+
+            res.setHeader(
+                "Cache-Control",
+                "no-store, no-cache, must-revalidate"
+            );
+
+            res.setHeader(
+                "Access-Control-Allow-Origin",
+                "*"
+            );
+
+            res.setHeader(
+                "Access-Control-Allow-Headers",
+                "*"
+            );
+
+            console.log(
+                "[PHIMHDCS][FHDC PROXY] MASTER SENT:",
+                {
+                    length: rewritten.length,
+                    origin: result.baseUrl
+                }
+            );
+
+            return res.status(200).send(rewritten);
+
+        } catch (error) {
+            console.error(
+                "[PHIMHDCS][FHDC PROXY] MASTER ERROR:",
+                error.message
+            );
+
+            return res
+                .status(502)
+                .type("text/plain")
+                .send("FHDC master proxy error");
+        }
+    }
+);
+
+// ------------------------------------------------------------
+// CHILD PLAYLIST / KEY / MAP / SEGMENT
+// ------------------------------------------------------------
+
+app.get(
+    "/phimhdcs/fhdc/resource",
+    async (req, res) => {
+        try {
+            const rawUrl =
+                String(req.query?.url || "").trim();
+
+            const rawOrigin =
+                String(req.query?.origin || "").trim();
+
+            const referer =
+                String(req.query?.referer || "").trim();
+
+            if (
+                !rawUrl ||
+                !rawOrigin ||
+                !referer
+            ) {
+                return res.status(400).send(
+                    "Missing FHDC resource parameters"
+                );
+            }
+
+            const targetUrl = new URL(rawUrl);
+const allowedOrigin = new URL(rawOrigin);
+
+const targetHost =
+    targetUrl.hostname.toLowerCase();
+
+const isTikTokCarrierHost =
+    /(?:^|\.)tiktokcdn\.com$/i.test(targetHost) ||
+    /(?:^|\.)ibyteimg\.com$/i.test(targetHost);
+
+const isIpAddress =
+    require("net").isIP(targetHost) !== 0;
+
+const validOrigin =
+    allowedOrigin.protocol === "https:" &&
+    /(^|\.)phimhdc\.com$/i.test(
+        allowedOrigin.hostname
+    );
+
+const validTarget =
+    targetUrl.protocol === "https:" &&
+    !isIpAddress &&
+    targetHost !== "localhost" &&
+    !/\.(?:local|internal|localhost|test)$/i.test(
+        targetHost
+    ) &&
+    !targetUrl.username &&
+    !targetUrl.password;
+
+if (!validOrigin || !validTarget) {
+    console.log(
+        "[PHIMHDCS][FHDC] RESOURCE HOST REJECTED:",
+        {
+            targetHost,
+            originHost: allowedOrigin.hostname
+        }
+    );
+
+    return res.status(403).send(
+        "FHDC resource host rejected"
+    );
+}
+
+            const requestHeaders = {
+                "User-Agent":
+                    "Mozilla/5.0 (Linux; Android 10; K) AppleWebKit/537.36 " +
+                    "(KHTML, like Gecko) Chrome/148.0.0.0 Mobile Safari/537.36",
+
+                "Accept": "*/*",
+                "Referer": referer,
+                "Origin": allowedOrigin.origin,
+                "Sec-Fetch-Dest": "empty",
+                "Sec-Fetch-Mode": "cors",
+                "Sec-Fetch-Site": "same-origin"
+            };
+
+if (
+    req.headers.range &&
+    !isTikTokCarrierHost
+) {
+    requestHeaders.Range =
+        req.headers.range;
+}
+            
+const upstream = await axios.get(
+    targetUrl.href,
+    {
+        headers: requestHeaders,
+        timeout: 25000,
+        maxRedirects: 5,
+
+        beforeRedirect: (options) => {
+            const redirectProtocol =
+                String(options.protocol || "");
+
+            const redirectHost =
+                String(options.hostname || "")
+                    .toLowerCase();
+
+            const redirectIsIp =
+                require("net").isIP(redirectHost) !== 0;
+
+            if (
+                redirectProtocol !== "https:" ||
+                redirectIsIp ||
+                redirectHost === "localhost" ||
+                /\.(?:local|internal|localhost|test)$/i.test(
+                    redirectHost
+                )
+            ) {
+                throw new Error(
+                    "FHDC CDN redirect rejected"
+                );
+            }
+        },
+
+        responseType: "arraybuffer",
+
+        validateStatus: status =>
+            status >= 200 && status < 400
+    }
+);
+
+            const contentType =
+                String(
+                    upstream.headers?.["content-type"] || ""
+                ).toLowerCase();
+
+            const body =
+                Buffer.from(upstream.data || []);
+
+            const isPlaylist =
+                contentType.includes("mpegurl") ||
+                /\.m3u8(?:[?#]|$)/i.test(targetUrl.href) ||
+                body
+                    .subarray(0, 64)
+                    .toString("utf8")
+                    .trimStart()
+                    .startsWith("#EXTM3U");
+
+            if (isPlaylist) {
+                const playlist =
+                    body.toString("utf8")
+                        .replace(/^\uFEFF/, "")
+                        .trim();
+
+                if (!playlist.startsWith("#EXTM3U")) {
+                    return res.status(502).send(
+                        "Invalid FHDC child playlist"
+                    );
+                }
+
+                const rewritten =
+                    phimhdcsFhdcRewritePlaylist(
+                        playlist,
+                        targetUrl.href,
+                        allowedOrigin.origin,
+                        referer
+                    );
 
                 res.setHeader(
-                    "Content-Length",
-                    contentLength
+                    "Content-Type",
+                    "application/vnd.apple.mpegurl"
+                );
+
+                res.setHeader(
+                    "Cache-Control",
+                    "no-store, no-cache, must-revalidate"
+                );
+
+                res.setHeader(
+                    "Access-Control-Allow-Origin",
+                    "*"
+                );
+
+                res.setHeader(
+                    "Access-Control-Allow-Headers",
+                    "*"
+                );
+
+                return res.status(upstream.status).send(
+                    rewritten
+                );
+            }
+
+// ============================================================
+// FHDC TIKTOK PNG CARRIER -> MPEG-TS
+// ============================================================
+
+const pngSignature = Buffer.from([
+    0x89, 0x50, 0x4e, 0x47,
+    0x0d, 0x0a, 0x1a, 0x0a
+]);
+
+const isFhdcPngCarrier =
+    isTikTokCarrierHost &&
+    body.length >= 8 &&
+    body.subarray(0, 8).equals(pngSignature);
+
+if (isFhdcPngCarrier) {
+
+    const ts =
+        phimhdcsFhdcUnwrapPngPayloadToTs(body);
+
+    if (!ts) {
+
+        console.error(
+            "[FHDC-DECODE] PNG TO TS FAILED:",
+            {
+                host: targetHost,
+                inputBytes: body.length
+            }
+        );
+
+        return res
+            .status(502)
+            .type("text/plain")
+            .send("FHDC PNG-to-TS decoding failed");
+
+    }
+
+    res.status(200);
+
+    res.setHeader(
+        "Content-Type",
+        "video/mp2t"
+    );
+
+    res.setHeader(
+        "Content-Length",
+        String(ts.length)
+    );
+
+    res.setHeader(
+        "Accept-Ranges",
+        "none"
+    );
+
+    res.setHeader(
+        "Cache-Control",
+        "no-store"
+    );
+
+    res.setHeader(
+        "Access-Control-Allow-Origin",
+        "*"
+    );
+
+    res.setHeader(
+        "Access-Control-Allow-Headers",
+        "*"
+    );
+
+    return res.send(ts);
+
+}
+
+            const responseType =
+                upstream.headers?.["content-type"];
+
+            if (responseType) {
+                res.setHeader(
+                    "Content-Type",
+                    responseType
                 );
             }
 
             const contentRange =
-                upstream.headers.get(
-                    "content-range"
-                );
+                upstream.headers?.["content-range"];
 
-            if (
-                contentRange
-            ) {
-
+            if (contentRange) {
                 res.setHeader(
                     "Content-Range",
                     contentRange
@@ -49645,14 +60968,9 @@ if (isM3U8) {
             }
 
             const acceptRanges =
-                upstream.headers.get(
-                    "accept-ranges"
-                );
+                upstream.headers?.["accept-ranges"];
 
-            if (
-                acceptRanges
-            ) {
-
+            if (acceptRanges) {
                 res.setHeader(
                     "Accept-Ranges",
                     acceptRanges
@@ -49675,29 +60993,20 @@ if (isM3U8) {
             );
 
             return res
-                .status(
-                    upstream.status
-                )
-                .send(buffer);
+                .status(upstream.status)
+                .send(body);
 
-        } catch (e) {
-
-            console.log(
-                "[PLT PROXY] ERROR:",
-                e?.message ||
-                e
+        } catch (error) {
+            console.error(
+                "[PHIMHDCS][FHDC PROXY] RESOURCE ERROR:",
+                error.response?.status ||
+                error.message
             );
 
-            if (
-                !res.headersSent
-            ) {
-
-                return res
-                    .status(502)
-                    .send(
-                        "PhimLongTieng proxy error"
-                    );
-            }
+            return res
+                .status(502)
+                .type("text/plain")
+                .send("FHDC resource proxy error");
         }
     }
 );
