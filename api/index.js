@@ -42605,7 +42605,8 @@ async function scrapePhimHDCS(
     streamType = "movie",
     titleVariants = [],
     imdbId = "",
-    seasonContext = null
+    seasonContext = null,
+    requestedDescription = ""
 ) {
 
     const streams = [];
@@ -42624,7 +42625,10 @@ async function scrapePhimHDCS(
     // =====================================================
 
     const normalizedPhimhdcsImdbId =
-        String(imdbId || "").trim().toLowerCase();
+    String(imdbId || "").trim().toLowerCase();
+
+// Chỉ lưu khi PhimAPI trả về IMDb ID trùng chính xác.
+let phimhdcsVerifiedImdbId = "";
 
     if (/^tt\d+$/i.test(normalizedPhimhdcsImdbId)) {
         const imdbLookupStartedAt = Date.now();
@@ -42727,15 +42731,24 @@ async function scrapePhimHDCS(
                     Number(seasonNumber) > 0 &&
                     phimApiSeason === Number(seasonNumber);
 
-                if (
-                    phimApiItem.slug &&
-                                        imdbMatches &&
-                    typeMatches &&
-                    (
-                        yearMatches ||
-                        phimApiSeasonMatches
-                    )
-                ) {
+                const exactImdbMatch =
+    candidateImdbId === normalizedPhimhdcsImdbId &&
+    /^tt\d+$/i.test(candidateImdbId);
+
+if (
+    phimApiItem.slug &&
+    imdbMatches &&
+    typeMatches &&
+    (
+        yearMatches ||
+        phimApiSeasonMatches ||
+        exactImdbMatch
+    )
+) {
+    if (exactImdbMatch) {
+        phimhdcsVerifiedImdbId = candidateImdbId;
+    }
+
                     requestedTitleVariants.push(
                         phimApiItem.name,
                         phimApiItem.origin_name,
@@ -44018,10 +44031,22 @@ console.log(
                             );
                     });
 
-                    return {
+                    const detailDescription = String(
+    page('meta[property="og:description"]').attr("content") ||
+    page('meta[name="description"]').attr("content") ||
+    page(".movie-description, .film-description, .description")
+        .first()
+        .text() ||
+    ""
+)
+    .replace(/\s+/g, " ")
+    .trim();
+
+return {
     candidate,
     html,
     aliases,
+    description: detailDescription,
     detailUrl: successfulDetailUrl,
     year:
         detailYear ||
@@ -44230,19 +44255,101 @@ if (installmentMismatch) {
     continue;
 }
 
-// Năm phát hành là điều kiện loại trừ,
-// không chỉ là điểm cộng/trừ.
-if (
+// ====================================================
+// IDENTITY CONFIRMATION
+// IMDb ID > DESCRIPTION > YEAR
+// ====================================================
+
+const requestedDescriptionText = String(
+    requestedDescription || ""
+)
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d");
+
+const candidateDescriptionText = String(
+    detail.description || ""
+)
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d");
+
+function getDescriptionTokens(value) {
+    return new Set(
+        String(value || "")
+            .replace(/[^\p{L}\p{N}]+/gu, " ")
+            .split(/\s+/)
+            .filter(word => word.length >= 4)
+    );
+}
+
+const requestedDescriptionTokens =
+    getDescriptionTokens(requestedDescriptionText);
+
+const candidateDescriptionTokens =
+    getDescriptionTokens(candidateDescriptionText);
+
+let sharedDescriptionTokens = 0;
+
+for (const token of requestedDescriptionTokens) {
+    if (candidateDescriptionTokens.has(token)) {
+        sharedDescriptionTokens++;
+    }
+}
+
+const descriptionSimilarity =
+    Math.min(
+        requestedDescriptionTokens.size,
+        candidateDescriptionTokens.size
+    ) > 0
+        ? sharedDescriptionTokens /
+          Math.min(
+              requestedDescriptionTokens.size,
+              candidateDescriptionTokens.size
+          )
+        : 0;
+
+// Mô tả chỉ được coi là bằng chứng hỗ trợ
+// khi có ít nhất 4 từ nội dung trùng nhau.
+const descriptionMatches =
+    sharedDescriptionTokens >= 4 &&
+    descriptionSimilarity >= 0.25;
+
+// IMDb phải trùng chính xác và tên/alias
+// của trang chi tiết phải khớp chính xác.
+const verifiedByImdb =
+    phimhdcsVerifiedImdbId === normalizedPhimhdcsImdbId &&
+    /^tt\d+$/i.test(phimhdcsVerifiedImdbId) &&
+    titleScore >= 1200;
+
+// Nếu không có IMDb xác nhận, mô tả chỉ hỗ trợ
+// khi tên/alias trang chi tiết cũng đã khớp.
+const verifiedByDescription =
+    descriptionMatches &&
+    titleScore >= 600;
+
+const yearDifference =
     Number(movieYear) > 0 &&
-    Number(detail.year) > 0 &&
-    Math.abs(
-        Number(detail.year) -
-        Number(movieYear)
-    ) > 1 &&
+    Number(detail.year) > 0
+        ? Math.abs(
+            Number(detail.year) -
+            Number(movieYear)
+        )
+        : 0;
+
+const yearMismatch =
+    yearDifference > 1 &&
     !(
         requestedSeasonForGuard > 1 &&
         candidateSeasonForGuard === requestedSeasonForGuard
-    )
+    );
+
+if (
+    yearMismatch &&
+    !verifiedByImdb &&
+    !verifiedByDescription
 ) {
     console.log(
         "[PHIMHDCS] CANDIDATE REJECTED — WRONG YEAR:",
@@ -44251,12 +44358,30 @@ if (
             requestedYear: movieYear,
             candidateTitle: candidate.title,
             candidateYear: detail.year,
+            imdbVerified: verifiedByImdb,
+            descriptionMatches,
+            sharedDescriptionTokens,
+            descriptionSimilarity,
             url: candidate.url
         })
     );
 
     continue;
 }
+
+console.log(
+    "[PHIMHDCS] IDENTITY EVIDENCE:",
+    JSON.stringify({
+        titleScore,
+        imdbVerified: verifiedByImdb,
+        descriptionMatches,
+        sharedDescriptionTokens,
+        descriptionSimilarity,
+        requestedYear: movieYear,
+        candidateYear: detail.year,
+        yearMismatch
+    })
+);
 
 console.log(
     "[PHIMHDCS] CANDIDATE IDENTITY GUARD PASS:",
@@ -44269,11 +44394,21 @@ console.log(
     })
 );
 
-            let score =
-                titleScore;
+            let score = titleScore;
 
-            // Năm chỉ dùng để phân biệt các phim cùng tên.
-            if (movieYear > 0 && detail.year > 0) {
+// IMDb trùng chính xác là bằng chứng ưu tiên cao.
+if (verifiedByImdb) {
+    score += 10000;
+}
+
+// Mô tả khớp giúp củng cố ứng viên.
+if (descriptionMatches) {
+    score += 1500;
+}
+
+// Năm chỉ dùng để phân biệt các ứng viên
+// khi không có bằng chứng định danh mạnh hơn.
+if (movieYear > 0 && detail.year > 0) {
 
                 if (
                     Number(detail.year) ===
@@ -50137,7 +50272,11 @@ return await scrapePhimHDCS(
         resolvedMetadata,
         seasonNumber,
         episodeNumber
-    )
+    ),
+    resolvedMetadata?.description ||
+    resolvedMetadata?.plot ||
+    resolvedMetadata?.overview ||
+    ""
 );
 
 })()
