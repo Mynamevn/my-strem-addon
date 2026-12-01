@@ -25015,53 +25015,14 @@ return {
     seasonStatus
 };
 
-    
     }).filter(candidate => {
-        // Không chọn ứng viên nếu tên không khớp.
+        // Không bao giờ chọn phim chỉ vì trùng năm.
         if (!candidate.titleMatched) {
-            return false;
-        }
-
-        // IMDb là định danh ưu tiên cao nhất.
-        // Nếu cả MOVINA và KKPhim đều có IMDb ID,
-        // hai ID bắt buộc phải giống nhau.
-        const requestedImdb =
-            String(imdbId || "")
-                .trim()
-                .toLowerCase();
-
-        const candidateImdb =
-            String(
-                candidate.item?.imdb?.id ||
-                candidate.item?.imdb_id ||
-                candidate.item?.imdbId ||
-                ""
-            )
-                .trim()
-                .toLowerCase();
-
-        if (
-            requestedImdb.startsWith("tt") &&
-            candidateImdb.startsWith("tt") &&
-            requestedImdb !== candidateImdb
-        ) {
-            console.log(
-                "[KKPHIM] REJECT IMDb MISMATCH:",
-                {
-                    requestedImdb,
-                    candidateImdb,
-                    name: candidate.item?.name,
-                    year: candidate.item?.year,
-                    slug: candidate.item?.slug
-                }
-            );
-
             return false;
         }
 
         return true;
     });
-
 
     ranked.sort((a, b) => {
         if (b.score !== a.score) {
