@@ -29417,17 +29417,115 @@ async function animeHaySearch(domain, title) {
                 title: searchTitle
             });
 
-            const response = await axios.get(url, {
-                timeout: 10000,
-                maxRedirects: 5,
-                headers
-            });
+            let response = await axios.get(url, {
+    timeout: 10000,
+    maxRedirects: 5,
+    headers
+});
 
-            const finalUrl =
-                response.request?.res?.responseUrl || url;
+let finalUrl =
+    response.request?.res?.responseUrl || url;
 
-            const html = String(response.data || "");
-            const $ = cheerio.load(html);
+let html = String(response.data || "");
+let $ = cheerio.load(html);
+
+// -----------------------------------------------------
+// ANIMEHAY DOMAIN HANDOFF
+// Nếu domain cũ trả trang "Đang chuyển sang tên miền mới",
+// đọc target trong JavaScript và truy vấn trực tiếp domain mới.
+// -----------------------------------------------------
+
+const handoffMatch = html.match(
+    /target\s*=\s*["'](https?:\/\/[^"'\\]+)["']/i
+);
+
+if (
+    /đang chuyển sang tên miền mới/i.test(
+        $("title").text()
+    ) &&
+    handoffMatch
+) {
+    try {
+        const targetUrl = new URL(handoffMatch[1]);
+        const targetOrigin = targetUrl.origin;
+
+        if (
+            targetUrl.protocol === "https:" &&
+            targetUrl.hostname.toLowerCase().startsWith("animehay")
+        ) {
+            const requestedUrl = new URL(url);
+
+            const retryUrl =
+                targetOrigin +
+                requestedUrl.pathname +
+                requestedUrl.search;
+
+            console.log(
+                "[ANIMEHAY] HANDOFF TARGET:",
+                {
+                    oldDomain: baseDomain,
+                    newDomain: targetOrigin,
+                    retryUrl
+                }
+            );
+
+            const retryResponse = await axios.get(
+                retryUrl,
+                {
+                    timeout: 10000,
+                    maxRedirects: 5,
+                    headers: {
+                        ...headers,
+                        Referer: targetOrigin + "/"
+                    }
+                }
+            );
+
+            const retryFinalUrl =
+                retryResponse.request?.res?.responseUrl ||
+                retryUrl;
+
+            const retryHtml =
+                String(retryResponse.data || "");
+
+            if (
+                !/đang chuyển sang tên miền mới/i.test(
+                    cheerio.load(retryHtml)("title").text()
+                )
+            ) {
+                response = retryResponse;
+                finalUrl = retryFinalUrl;
+                html = retryHtml;
+                $ = cheerio.load(html);
+
+                const activeOrigin =
+                    new URL(finalUrl).origin;
+
+                animeHayActiveDomain = activeOrigin;
+                animeHayDirectoryActiveDomain = activeOrigin;
+
+                console.log(
+                    "[ANIMEHAY] HANDOFF SUCCESS:",
+                    {
+                        activeDomain: activeOrigin,
+                        htmlLength: html.length
+                    }
+                );
+            } else {
+                console.log(
+                    "[ANIMEHAY] HANDOFF STILL REDIRECTING:",
+                    retryFinalUrl
+                );
+            }
+        }
+    } catch (handoffError) {
+        console.log(
+            "[ANIMEHAY] HANDOFF ERROR:",
+            handoffError?.message || handoffError
+        );
+    }
+}
+
             const before = results.length;
 
             console.log("[ANIMEHAY] SEARCH PAGE RESULT:", {
