@@ -37156,7 +37156,7 @@ if (
                 .map(title =>
                     onflixNormalizeText(title)
                 )
-                .filter(title => title.length >= 10);
+                .filter(Boolean);
 
         const detailChecks = await Promise.all(
             detailVerificationCandidates.map(async item => {
