@@ -50939,9 +50939,34 @@ return await scrapePhimHDCS(
   // PhimLongTieng bắt đầu sớm, chỉ chờ KKPhim để lấy
   // bằng chứng hỗ trợ. Không chờ NguonC/VSMov/PhimHDCS.
   const longtiengPromise = (async () => {
-      try {
-         
-const kkphimSupport = await kkphimPromise;
+    try {
+
+        console.log(
+            "[PHIMLONGTIENG] PROVIDER TASK ENTERED:",
+            JSON.stringify({
+                title: movieName,
+                type: streamType,
+                season: seasonNumber,
+                episode: episodeNumber
+            })
+        );
+
+        console.log(
+            "[PHIMLONGTIENG] WAITING FOR KKPHIM SUPPORT"
+        );
+
+        const kkphimSupport = await kkphimPromise;
+
+        console.log(
+            "[PHIMLONGTIENG] KKPHIM SUPPORT READY:",
+            Array.isArray(kkphimSupport)
+                ? kkphimSupport.length
+                : "INVALID"
+        );
+
+        console.log(
+            "[PHIMLONGTIENG] WAITING FOR UNIVERSAL IDENTITY"
+        );
 
 // Dùng Universal Identity đã được MOVINA xác định.
 // Không tự lấy năm khác nếu không có IMDb ID hợp lệ.
