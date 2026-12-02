@@ -37079,6 +37079,224 @@ if (identityMatchedCandidates.length > 0) {
 }
 
 
+// =====================================================
+// ONFLIX — DETAIL-BASED IDENTITY + SEASON VERIFICATION
+//
+// Chỉ chạy khi các ứng viên đã qua identity validation
+// không có ứng viên nào thuộc đúng mùa yêu cầu.
+//
+// Không nới lỏng shared identity validator.
+// Chỉ kiểm tra tối đa 3 trang có dấu hiệu đúng mùa.
+// =====================================================
+
+let onflixPreloadedDetail = null;
+let onflixPreloadedDetailUrl = "";
+
+if (
+    streamType === "series" &&
+    Number(seasonNumber) > 0
+) {
+    const hasVerifiedSeasonCandidate =
+        candidatePool.some(item =>
+            movinaGetSeasonMatchStatus(
+                [
+                    item?.title,
+                    item?.url,
+                    item?.slug
+                ],
+                seasonNumber
+            ) === "match"
+        );
+
+    if (!hasVerifiedSeasonCandidate) {
+
+        const detailVerificationCandidates =
+            availableCandidates
+                .filter(item =>
+                    movinaGetSeasonMatchStatus(
+                        [
+                            item?.title,
+                            item?.url,
+                            item?.slug
+                        ],
+                        seasonNumber
+                    ) === "match"
+                )
+                .slice(0, 3);
+
+        console.info(
+            TAG,
+            "DETAIL IDENTITY CHECK START:",
+            JSON.stringify({
+                requestedSeason: Number(seasonNumber),
+                candidateCount:
+                    detailVerificationCandidates.length,
+                candidates:
+                    detailVerificationCandidates.map(item => ({
+                        title: item?.title || "",
+                        year: item?.year || 0,
+                        url: item?.url || ""
+                    }))
+            })
+        );
+
+        // Chỉ dùng tên tác phẩm gốc chưa mang số mùa.
+        // Không dùng alias ngắn như S4, TenSura để xác minh.
+        const baseIdentityTitles =
+            (Array.isArray(onflixIdentity.titles)
+                ? onflixIdentity.titles
+                : []
+            )
+                .filter(title =>
+                    movinaGetSeasonMatchStatus(
+                        [title],
+                        seasonNumber
+                    ) === "unknown"
+                )
+                .map(title =>
+                    onflixNormalizeText(title)
+                )
+                .filter(title => title.length >= 16);
+
+        const detailChecks = await Promise.all(
+            detailVerificationCandidates.map(async item => {
+                try {
+                    const detail = await fetchOnflix(
+                        item.url,
+                        {
+                            action: "load"
+                        }
+                    );
+
+                    const detailTitleValues = [
+                        detail?.title,
+                        ...(Array.isArray(detail?.alternateTitles)
+                            ? detail.alternateTitles
+                            : [])
+                    ]
+                        .filter(Boolean);
+
+                    const normalizedDetailTitles =
+                        detailTitleValues.map(value =>
+                            onflixNormalizeText(value)
+                        );
+
+                    // Tên gốc phải xuất hiện nguyên cụm
+                    // trong tiêu đề hoặc tên thay thế.
+                    const identityMatched =
+                        baseIdentityTitles.some(baseTitle =>
+                            normalizedDetailTitles.some(detailTitle =>
+                                detailTitle === baseTitle ||
+                                detailTitle.includes(baseTitle)
+                            )
+                        );
+
+                    // Trang chi tiết phải xác nhận đúng mùa.
+                    const detailSeasonStatus =
+                        movinaGetSeasonMatchStatus(
+                            [
+                                detail?.title,
+                                ...(Array.isArray(detail?.alternateTitles)
+                                    ? detail.alternateTitles
+                                    : []),
+                                item?.url
+                            ],
+                            seasonNumber
+                        );
+
+                    const accepted =
+                        !detail?.error &&
+                        identityMatched &&
+                        detailSeasonStatus === "match";
+
+                    console.info(
+                        TAG,
+                        "DETAIL IDENTITY CHECK RESULT:",
+                        JSON.stringify({
+                            candidateTitle: item?.title || "",
+                            detailTitle: detail?.title || "",
+                            alternateTitles:
+                                detail?.alternateTitles || [],
+                            identityMatched,
+                            detailSeasonStatus,
+                            accepted,
+                            url: item?.url || ""
+                        })
+                    );
+
+                    return {
+                        item,
+                        detail,
+                        accepted
+                    };
+
+                } catch (error) {
+                    console.warn(
+                        TAG,
+                        "DETAIL IDENTITY CHECK FAILED:",
+                        JSON.stringify({
+                            title: item?.title || "",
+                            url: item?.url || "",
+                            message:
+                                error?.message || String(error)
+                        })
+                    );
+
+                    return {
+                        item,
+                        detail: null,
+                        accepted: false
+                    };
+                }
+            })
+        );
+
+        const verifiedDetailCandidate =
+            detailChecks.find(entry => entry.accepted);
+
+        if (verifiedDetailCandidate) {
+
+            candidatePool = [
+                verifiedDetailCandidate.item
+            ];
+
+            // Lưu lại để bước tải detail phía dưới dùng lại.
+            onflixPreloadedDetail =
+                verifiedDetailCandidate.detail;
+
+            onflixPreloadedDetailUrl =
+                verifiedDetailCandidate.item.url;
+
+            console.info(
+                TAG,
+                "DETAIL-VERIFIED CANDIDATE SELECTED:",
+                JSON.stringify({
+                    title:
+                        verifiedDetailCandidate.item.title,
+                    detailTitle:
+                        verifiedDetailCandidate.detail?.title,
+                    url:
+                        verifiedDetailCandidate.item.url,
+                    requestedSeason:
+                        Number(seasonNumber)
+                })
+            );
+
+        } else {
+            console.warn(
+                TAG,
+                "NO DETAIL-VERIFIED SEASON CANDIDATE:",
+                JSON.stringify({
+                    requestedSeason:
+                        Number(seasonNumber),
+                    checked:
+                        detailChecks.length
+                })
+            );
+        }
+    }
+}
+
 // Tiếp tục lọc mùa trên những ứng viên đã xác minh danh tính.
 if (
     streamType === "series" &&
@@ -37163,12 +37381,28 @@ const detailStartedAt = Date.now();
 
 let detail;
 
+
 try {
-    detail = await fetchOnflix(candidate.url, {
-        action: "load"
-    });
+    if (
+        onflixPreloadedDetail &&
+        onflixPreloadedDetailUrl === candidate.url
+    ) {
+        detail = onflixPreloadedDetail;
+
+        console.info(
+            TAG,
+            "DETAIL REUSED FROM IDENTITY CHECK:",
+            candidate.url
+        );
+
+    } else {
+        detail = await fetchOnflix(candidate.url, {
+            action: "load"
+        });
+    }
 
     console.info(TAG, "DETAIL REQUEST FINISHED:", JSON.stringify({
+
         elapsedMs: Date.now() - detailStartedAt,
         title: detail?.title || "",
         recordsFound: detail?.recordsFound ?? detail?.records?.length ?? 0,
