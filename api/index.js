@@ -39678,6 +39678,36 @@ title:
         const searchHtml =
             await searchRes.text();
 
+        const searchPageTitleMatch =
+            searchHtml.match(
+                /<title[^>]*>([\s\S]*?)<\/title>/i
+            );
+
+        const searchPageTitle =
+            searchPageTitleMatch
+                ? searchPageTitleMatch[1]
+                    .replace(/<[^>]+>/g, " ")
+                    .replace(/\s+/g, " ")
+                    .trim()
+                : "";
+
+        console.info(
+            "[PHIMLONGTIENG] SEARCH PAGE DIAGNOSTIC:",
+            JSON.stringify({
+                requestedTitle: movieName,
+                searchUrl,
+                finalSearchUrl,
+                directUrl,
+                status: searchRes.status,
+                pageTitle: searchPageTitle,
+                htmlLength: searchHtml.length,
+                containsRequestedSlug:
+                    searchHtml.toLowerCase().includes(
+                        slugify(movieName).toLowerCase()
+                    )
+            })
+        );
+
         // ========================================================
         // 13.1. SEARCH CANDIDATES
         // ========================================================
@@ -40945,6 +40975,27 @@ if (
                     });
 
                 }
+
+                console.info(
+                    "[PHIMLONGTIENG] RAW EPISODE URL SAMPLE:",
+                    JSON.stringify(
+                        episodes.slice(0, 40).map(episode => {
+                            let pathname = "";
+
+                            try {
+                                pathname =
+                                    new URL(episode.href).pathname;
+                            } catch (_) {}
+
+                            return {
+                                name: episode.name,
+                                number: episode.number,
+                                href: episode.href,
+                                pathname
+                            };
+                        })
+                    )
+                );
 
                 console.log(
                     "[PHIMLONGTIENG] Candidate episodes:",
