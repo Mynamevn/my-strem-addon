@@ -37970,12 +37970,19 @@ async function scrapePhimLongTieng(
             ? supportContext
             : {};
 
-    const supportOriginalName =
+        const supportOriginalName =
         String(
             context.originalName ||
             movieName ||
             ""
         ).trim();
+
+    const supportIdentityTitles =
+        Array.isArray(context.identityTitles)
+            ? context.identityTitles
+                .map(value => String(value || "").trim())
+                .filter(Boolean)
+            : [];
 
 const supportIdentityYear =
     Number(context.identityYear) || 0;
@@ -50885,83 +50892,90 @@ return await scrapePhimHDCS(
 
   ]);
 
-  // PhimLongTieng bắt đầu sớm, chỉ chờ KKPhim để lấy
-  // bằng chứng hỗ trợ. Không chờ NguonC/VSMov/PhimHDCS.
-  const longtiengPromise = (async () => {
-      try {
-         
-const kkphimSupport = await kkphimPromise;
+  // =====================================================
+// PHIMLONGTIENG — START IMMEDIATELY
+// Chỉ chờ Universal Identity trước khi tìm kiếm.
+// Không chờ KKPhim hoặc provider khác.
+// =====================================================
 
-// Dùng Universal Identity đã được MOVINA xác định.
-// Không tự lấy năm khác nếu không có IMDb ID hợp lệ.
-const pltUniversalIdentity =
-    await nguoncUniversalTitleIdentityPromise;
+const longtiengPromise = (async () => {
+    try {
+        const pltUniversalIdentity =
+            await nguoncUniversalTitleIdentityPromise;
 
-const pltIdentityImdbId =
-    String(pltUniversalIdentity?.imdbId || "")
-        .trim()
-        .toLowerCase();
+        const pltIdentityImdbId =
+            String(pltUniversalIdentity?.imdbId || "")
+                .trim()
+                .toLowerCase();
 
-const pltIdentityYear =
-    Number(pltUniversalIdentity?.identityYear) || 0;
+        const pltIdentityYear =
+            Number(pltUniversalIdentity?.identityYear) || 0;
 
-const pltUseVerifiedIdentity =
-    /^tt\d+$/i.test(pltIdentityImdbId) &&
-    pltIdentityYear > 0;
+        const pltUseVerifiedIdentity =
+            /^tt\d+$/i.test(pltIdentityImdbId) &&
+            pltIdentityYear > 0;
 
-const supportContext = {
-    originalName: movieName,
+        const pltIdentityTitles =
+            Array.isArray(pltUniversalIdentity?.titles)
+                ? pltUniversalIdentity.titles
+                : [];
 
-    targetYear: movieYear,
+        const supportContext = {
+            originalName: movieName,
 
-    identityYear: pltUseVerifiedIdentity
-        ? pltIdentityYear
-        : 0,
+            targetYear: movieYear,
 
-    imdbId: pltUseVerifiedIdentity
-        ? pltIdentityImdbId
-        : "",
+            identityYear: pltUseVerifiedIdentity
+                ? pltIdentityYear
+                : 0,
 
-    seasonNumber,
-    episodeNumber,
-    streamType,
+            imdbId: pltUseVerifiedIdentity
+                ? pltIdentityImdbId
+                : "",
 
-    kkphim: Array.isArray(kkphimSupport)
-        ? kkphimSupport
-        : [],
+            identityTitles: pltIdentityTitles,
 
-    nguonc: [],
-    vsmov: [],
-    phimhdcs: []
-};
+            seasonNumber,
+            episodeNumber,
+            streamType,
 
-console.log(
-    "[PHIMLONGTIENG] IDENTITY YEAR CONTEXT:",
-    {
-        requestedYear: movieYear,
-        identityYear: pltIdentityYear,
-        imdbId: pltIdentityImdbId,
-        usingVerifiedIdentity: pltUseVerifiedIdentity
+            // Không chờ KKPhim để bắt đầu tìm kiếm.
+            // PhimLongTieng vẫn tự xác minh candidate.
+            kkphim: [],
+            nguonc: [],
+            vsmov: [],
+            phimhdcs: []
+        };
+
+        console.log(
+            "[PHIMLONGTIENG] UNIVERSAL IDENTITY READY:",
+            JSON.stringify({
+                title: movieName,
+                imdbId: pltIdentityImdbId || null,
+                identityYear: pltIdentityYear || null,
+                titleCount: pltIdentityTitles.length,
+                titles: pltIdentityTitles
+            })
+        );
+
+        const streams = await scrapePhimLongTieng(
+            movieName,
+            episodeNumber,
+            movieYear,
+            supportContext
+        );
+
+        return Array.isArray(streams) ? streams : [];
+
+    } catch (e) {
+        console.error(
+            "[PHIM LONG TIENG ERROR]:",
+            e?.stack || e?.message || e
+        );
+
+        return [];
     }
-);
-
-
-          const streams = await scrapePhimLongTieng(
-              movieName,
-              episodeNumber,
-              movieYear,
-              supportContext
-          );
-
-          return Array.isArray(streams) ? streams : [];
-      } catch (e) {
-          console.error(
-              "[PHIM LONG TIENG ERROR]:",
-              e?.stack || e?.message || e
-          );
-          return [];
-      }
-  })();
+})();
 
   // Thu gom toàn bộ kết quả; không trả sớm khi mới có một nguồn.
   let providerResults = [];
