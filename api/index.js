@@ -36885,7 +36885,97 @@ console.info(TAG, "IDENTITY VALIDATION:", {
         }))
 });
 
-candidatePool = identityMatchedCandidates;
+
+if (identityMatchedCandidates.length > 0) {
+
+    // Giữ nguyên kết quả đã vượt qua xác minh.
+    candidatePool = identityMatchedCandidates;
+
+} else {
+
+    // Fallback an toàn theo cách chọn tên phim của baseline.
+    // Chỉ dùng khi toàn bộ ứng viên bị bộ xác minh mới từ chối.
+    const requestedTitles = [
+        query,
+        ...(Array.isArray(titleVariants)
+            ? titleVariants
+            : [])
+    ]
+        .map(title => normalize(title))
+        .filter(Boolean);
+
+    const fallbackCandidates =
+        availableCandidates
+            .map(item => {
+
+                const candidateTitle =
+                    normalize(item?.title || "");
+
+                if (!candidateTitle || !item?.url) {
+                    return null;
+                }
+
+                const titleMatch =
+                    requestedTitles.some(requestedTitle =>
+                        candidateTitle === requestedTitle ||
+                        candidateTitle.includes(requestedTitle) ||
+                        requestedTitle.includes(candidateTitle)
+                    );
+
+                if (!titleMatch) {
+                    return null;
+                }
+
+                const candidateYear =
+                    Number(item.year) || 0;
+
+                const requestedYear =
+                    Number(movieYear) || 0;
+
+                if (
+                    candidateYear &&
+                    requestedYear &&
+                    Math.abs(candidateYear - requestedYear) > 1
+                ) {
+                    return null;
+                }
+
+                const exactMatch =
+                    requestedTitles.some(
+                        requestedTitle =>
+                            candidateTitle === requestedTitle
+                    );
+
+                return {
+                    item,
+                    score: exactMatch ? 2 : 1
+                };
+
+            })
+            .filter(Boolean)
+            .sort((a, b) => b.score - a.score);
+
+    candidatePool = fallbackCandidates.length
+        ? [fallbackCandidates[0].item]
+        : [];
+
+    console.warn(
+        TAG,
+        "IDENTITY FALLBACK:",
+        JSON.stringify({
+            query,
+            requestedYear: movieYear,
+            rejectedCount: identityChecks.length,
+            fallbackCount: fallbackCandidates.length,
+            selected: candidatePool.map(item => ({
+                title: item.title,
+                year: item.year,
+                url: item.url
+            }))
+        })
+    );
+}
+
 
 // Tiếp tục lọc mùa trên những ứng viên đã xác minh danh tính.
 if (
