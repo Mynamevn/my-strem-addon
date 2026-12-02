@@ -51081,10 +51081,58 @@ const longtiengPromise = (async () => {
             /^tt\d+$/i.test(pltIdentityImdbId) &&
             pltIdentityYear > 0;
 
+        
+        // ========================================================
+        // PHIMLONGTIENG — UNIVERSAL + METADATA TITLE VARIANTS
+        // Dùng cùng cơ chế tập hợp tên tìm kiếm của Onflix.
+        // ========================================================
+
+        const pltSearchTitleContext =
+            movinaBuildProviderSearchContext(
+                {
+                    title: movieName,
+                    titles: pltUniversalIdentity?.titles || []
+                },
+                {
+                    title: movieName,
+
+                    titleVariants: [
+                        resolvedMetadata?.name,
+                        resolvedMetadata?.origin_name,
+                        resolvedMetadata?.original_name,
+                        resolvedMetadata?.originalName,
+                        resolvedMetadata?.title,
+                        resolvedMetadata?.english_name,
+                        resolvedMetadata?.englishName,
+                        resolvedMetadata?.title_en,
+                        resolvedMetadata?.en_name,
+                        resolvedMetadata?.aliases,
+                        resolvedMetadata?.aka,
+                        resolvedMetadata?.alternative_names,
+                        resolvedMetadata?.alternative_titles,
+                        resolvedMetadata?.other_names,
+                        resolvedMetadata?.also_known_as,
+                        resolvedMetadata?.titles
+                    ],
+
+                    year: movieYear,
+
+                    identityYear: pltUseVerifiedIdentity
+                        ? pltIdentityYear
+                        : movieYear,
+
+                    imdbId: pltIdentityImdbId,
+
+                    type: streamType,
+
+                    seasonNumber,
+                    episodeNumber
+                }
+            );
+
         const pltIdentityTitles =
-            Array.isArray(pltUniversalIdentity?.titles)
-                ? pltUniversalIdentity.titles
-                : [];
+            pltSearchTitleContext.searchTitles;
+
 
         const supportContext = {
             originalName: movieName,
