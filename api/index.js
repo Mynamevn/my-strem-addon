@@ -23095,15 +23095,24 @@ LIMIT 40
             ...new Set([...basic, ...uniqueVariants])
         ].slice(0, 12);
 
+    
     } catch (error) {
         console.log("[KKPHIM] METADATA ALIAS LOOKUP ERROR:", {
             imdbId: id,
             status: error?.response?.status || 0,
-            message: error?.message || String(error)
+            message: error?.message || String(error),
+            responseData: error?.response?.data || null,
+            responseHeaders: error?.response?.headers
+                ? {
+                    contentType: error.response.headers["content-type"],
+                    retryAfter: error.response.headers["retry-after"]
+                }
+                : null
         });
 
         return basic;
     }
+
 }
 
 
