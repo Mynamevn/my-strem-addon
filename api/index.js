@@ -23095,24 +23095,37 @@ LIMIT 40
             ...new Set([...basic, ...uniqueVariants])
         ].slice(0, 12);
 
-    
-    } catch (error) {
+        } catch (error) {
+        const responseData = error?.response?.data;
+
+        let responseBody = "";
+
+        try {
+            responseBody =
+                typeof responseData === "string"
+                    ? responseData
+                    : JSON.stringify(responseData || {});
+        } catch (serializeError) {
+            responseBody = String(responseData || "");
+        }
+
         console.log("[KKPHIM] METADATA ALIAS LOOKUP ERROR:", {
             imdbId: id,
+            url: "https://query.wikidata.org/sparql",
             status: error?.response?.status || 0,
+            code: error?.code || "",
             message: error?.message || String(error),
-            responseData: error?.response?.data || null,
-            responseHeaders: error?.response?.headers
-                ? {
-                    contentType: error.response.headers["content-type"],
-                    retryAfter: error.response.headers["retry-after"]
-                }
-                : null
+            responseHeaders: {
+                contentType:
+                    error?.response?.headers?.["content-type"] || "",
+                retryAfter:
+                    error?.response?.headers?.["retry-after"] || ""
+            },
+            responseBody: responseBody.slice(0, 2000)
         });
 
         return basic;
     }
-
 }
 
 
