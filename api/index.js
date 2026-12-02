@@ -43787,6 +43787,7 @@ console.log(
         const target =
             normalizeTitle(movieName);
 
+        
         function normalizeAliasTitle(value) {
             return normalizeTitle(value)
                 .replace(/\b(19|20)\d{2}\b/g, " ")
@@ -43794,10 +43795,28 @@ console.log(
                 .trim();
         }
 
+        // Chuẩn hóa tên series để nhận diện trường hợp
+        // website đặt tên phần đầu là "Phần 1" / "Part 1".
+        //
+        // Chỉ bỏ hậu tố mùa/phần ở CUỐI tên.
+        // Không xóa các thành phần tên như Shippuden,
+        // Boruto hoặc Movie.
+        function normalizeAliasBaseTitle(value) {
+            return normalizeAliasTitle(value)
+                .replace(
+                    /\s+(?:phan|mua|season|part|s)\s*0*\d+\s*$/i,
+                    ""
+                )
+                .replace(/\s+/g, " ")
+                .trim();
+        }
 
         function getAliasMatchScore(alias) {
             const normalizedAlias =
                 normalizeAliasTitle(alias);
+
+            const normalizedAliasBase =
+                normalizeAliasBaseTitle(alias);
 
             if (
                 !normalizedAlias ||
@@ -43812,6 +43831,9 @@ console.log(
                 const normalizedRequested =
                     normalizeAliasTitle(requested);
 
+                const normalizedRequestedBase =
+                    normalizeAliasBaseTitle(requested);
+
                 if (
                     !normalizedRequested ||
                     normalizedRequested.length < 4
@@ -43819,11 +43841,19 @@ console.log(
                     continue;
                 }
 
-                if (normalizedAlias === normalizedRequested) {
+                // Khớp chính xác tên gốc sau khi bỏ hậu tố mùa/phần.
+                // Ví dụ: Naruto Phần 1 -> Naruto.
+                if (
+                    normalizedAliasBase &&
+                    normalizedRequestedBase &&
+                    normalizedAliasBase === normalizedRequestedBase
+                ) {
                     bestScore = Math.max(bestScore, 1200);
                     continue;
                 }
 
+                // Giữ nguyên điều kiện so khớp một phần nghiêm ngặt
+                // cho các tên dài, tránh nhận nhầm sequel.
                 if (
                     normalizedAlias.length >= 7 &&
                     normalizedRequested.length >= 7 &&
