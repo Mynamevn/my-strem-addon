@@ -36777,9 +36777,48 @@ async function fetchOnflixProvider(
                 }
             );
 
-        // Giới hạn 7 truy vấn để không vượt timeout Onflix.
-        const onflixSearchTitles =
-            onflixSearchContext.searchTitles.slice(0, 7);
+                // Giữ giới hạn 7 truy vấn.
+        // Với series, ưu tiên alias thể hiện đúng mùa yêu cầu.
+        const allOnflixSearchTitles =
+            onflixSearchContext.searchTitles;
+
+        let onflixSearchTitles =
+            allOnflixSearchTitles.slice(0, 7);
+
+        if (
+            streamType === "series" &&
+            Number(seasonNumber) > 0
+        ) {
+            const primarySearchTitle =
+                allOnflixSearchTitles[0] || query;
+
+            const matchingSeasonTitles = [];
+            const unmarkedTitles = [];
+
+            for (
+                const title of allOnflixSearchTitles.slice(1)
+            ) {
+                const seasonStatus =
+                    movinaGetSeasonMatchStatus(
+                        [title],
+                        seasonNumber
+                    );
+
+                if (seasonStatus === "match") {
+                    matchingSeasonTitles.push(title);
+                } else if (seasonStatus !== "mismatch") {
+                    unmarkedTitles.push(title);
+                }
+            }
+
+            onflixSearchTitles = [
+                ...new Set([
+                    primarySearchTitle,
+                    ...matchingSeasonTitles,
+                    ...unmarkedTitles
+                ])
+            ].slice(0, 7);
+        }
 
         console.info(TAG, "SEARCH CONTEXT:", {
             primaryTitle: onflixSearchContext.primaryTitle,
@@ -49850,10 +49889,22 @@ fetchAnimeHay(
 
   
   // =====================================================
-  // MOVINA — ONFLIX PROVIDER
-  // Chạy song song, không phụ thuộc điều kiện nhận diện anime.
-  // Có giới hạn chờ riêng để tránh Onflix giữ request quá lâu.
+  // ONFLIX — REUSE UNIVERSAL TITLE IDENTITY
+  // Dùng lại Promise đã được tạo cho các provider khác.
+  // Không gọi lại IMDb / Cinemeta / Wikidata.
   // =====================================================
+
+  const onflixUniversalIdentityPromise =
+      Promise.resolve()
+          .then(() => nguoncUniversalTitleIdentityPromise)
+          .catch(error => {
+              console.warn(
+                  "[MOVINA-ONFLIX] UNIVERSAL IDENTITY FAILED:",
+                  error?.message || error
+              );
+
+              return null;
+          });
 
   const onflixPromise = (async () => {
       const startedAt = Date.now();
@@ -49905,20 +49956,47 @@ const onflixTitleVariants =
         }
     ).searchTitles.slice(1, 7);
 
-const fetchPromise = fetchOnflixProvider(
-    movieName,
-    movieYear,
-    seasonNumber,
-    episodeNumber,
-    streamType,
-    movinaBuildKKPhimSeasonContext(
-        resolvedMetadata,
-        seasonNumber,
-        episodeNumber
-    ),
-    [],
-    onflixTitleVariants
-);
+const fetchPromise =
+    onflixUniversalIdentityPromise.then(identity => {
+
+        const universalTitles =
+            Array.isArray(identity?.titles)
+                ? identity.titles
+                : [];
+
+        // Universal Identity đứng trước alias metadata.
+        // Giữ nguyên tên chính và loại trùng trong hàm tìm kiếm.
+        const mergedOnflixTitleVariants = [
+            ...universalTitles,
+            ...onflixTitleVariants
+        ];
+
+        console.log(
+            "[MOVINA-ONFLIX] UNIVERSAL SEARCH TITLES:",
+            JSON.stringify({
+                imdbId: identity?.imdbId || null,
+                universalTitleCount: universalTitles.length,
+                metadataTitleCount: onflixTitleVariants.length,
+                requestedSeason: seasonNumber,
+                titles: mergedOnflixTitleVariants
+            })
+        );
+
+        return fetchOnflixProvider(
+            movieName,
+            movieYear,
+            seasonNumber,
+            episodeNumber,
+            streamType,
+            movinaBuildKKPhimSeasonContext(
+                resolvedMetadata,
+                seasonNumber,
+                episodeNumber
+            ),
+            [],
+            mergedOnflixTitleVariants
+        );
+    });
 
           const result = await Promise.race([
               fetchPromise,
