@@ -43233,6 +43233,7 @@ function isPhimHDCSUrl(value) {
                 // Ưu tiên domain có kết quả gần với tên phim.
 
 
+                
                 const searchTitleVariants = [
                     movieName,
                     ...finalRequestedTitleVariants
@@ -43244,21 +43245,52 @@ function isPhimHDCSUrl(value) {
                         value.length >= 4
                     );
 
+                // Chỉ bỏ hậu tố mùa/phần ở cuối tên.
+                // Không bỏ Shippuden, Boruto hoặc Movie.
+                function normalizePhimHDCSBaseSearchTitle(value) {
+                    return normalizeTitle(value)
+                        .replace(
+                            /\s+(?:phan|mua|season|part|s)\s*0*\d+\s*$/i,
+                            ""
+                        )
+                        .replace(/\s+/g, " ")
+                        .trim();
+                }
+
+                const searchTitleBaseVariants =
+                    new Set(
+                        searchTitleVariants
+                            .map(normalizePhimHDCSBaseSearchTitle)
+                            .filter(Boolean)
+                    );
+
                 const hasTitleMatch =
                     domainCandidates.some(candidate => {
 
                         const candidateTitle =
-                            normalizeTitle(
-                                candidate.title
-                            );
+                            normalizeTitle(candidate.title);
 
-                        if (
-                            !candidateTitle ||
-                            candidateTitle.length < 4
-                        ) {
+                        if (!candidateTitle) {
                             return false;
                         }
 
+                        const candidateBaseTitle =
+                            normalizePhimHDCSBaseSearchTitle(
+                                candidate.title
+                            );
+
+                        // Khớp chính xác tên gốc sau khi bỏ hậu tố mùa/phần.
+                        if (
+                            candidateBaseTitle &&
+                            searchTitleBaseVariants.has(
+                                candidateBaseTitle
+                            )
+                        ) {
+                            return true;
+                        }
+
+                        // Giữ điều kiện so khớp một phần cũ
+                        // cho các trường hợp tên dài.
                         return searchTitleVariants.some(
                             requestedTitle => {
 
@@ -43278,6 +43310,7 @@ function isPhimHDCSUrl(value) {
                         );
 
                     });
+
 
                 if (
                     hasTitleMatch
@@ -43710,17 +43743,88 @@ async function phimhdcsAliasSearchWorker() {
     }
 }
 
-await Promise.all(
-    Array.from(
-        {
-            length: Math.min(
-                3,
-                phimhdcsAliasTasks.length
+
+const requestedPhimHDCSBaseTitles =
+    new Set(
+        [
+            movieName,
+            ...finalRequestedTitleVariants
+        ]
+            .map(value =>
+                normalizeTitle(value)
+                    .replace(
+                        /\s+(?:phan|mua|season|part|s)\s*0*\d+\s*$/i,
+                        ""
+                    )
+                    .replace(/\s+/g, " ")
+                    .trim()
             )
-        },
-        () => phimhdcsAliasSearchWorker()
-    )
-);
+            .filter(Boolean)
+    );
+
+const hasExistingBaseSeriesCandidate =
+    streamType === "series" &&
+    candidates.some(candidate => {
+
+        const candidateBaseTitle =
+            normalizeTitle(candidate.title)
+                .replace(
+                    /\s+(?:phan|mua|season|part|s)\s*0*\d+\s*$/i,
+                    ""
+                )
+                .replace(/\s+/g, " ")
+                .trim();
+
+        return requestedPhimHDCSBaseTitles.has(
+            candidateBaseTitle
+        );
+
+    });
+
+if (hasExistingBaseSeriesCandidate) {
+
+    console.log(
+        "[PHIMHDCS] ALIAS SEARCH SKIPPED — BASE SERIES CANDIDATE FOUND:",
+        JSON.stringify({
+            requested: movieName,
+            candidates: candidates
+                .filter(candidate => {
+                    const baseTitle =
+                        normalizeTitle(candidate.title)
+                            .replace(
+                                /\s+(?:phan|mua|season|part|s)\s*0*\d+\s*$/i,
+                                ""
+                            )
+                            .replace(/\s+/g, " ")
+                            .trim();
+
+                    return requestedPhimHDCSBaseTitles.has(
+                        baseTitle
+                    );
+                })
+                .map(candidate => ({
+                    title: candidate.title,
+                    url: candidate.url
+                }))
+        })
+    );
+
+} else {
+
+    await Promise.all(
+        Array.from(
+            {
+                length: Math.min(
+                    3,
+                    phimhdcsAliasTasks.length
+                )
+            },
+            () => phimhdcsAliasSearchWorker()
+        )
+    );
+
+}
+
 
 console.log(
     "[PHIMHDCS] MULTI-ALIAS SEARCH COMPLETE:",
