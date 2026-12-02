@@ -36754,9 +36754,12 @@ async function fetchOnflixProvider(
                 }
             );
 
-        // Giới hạn 7 truy vấn để không vượt timeout Onflix.
-        const onflixSearchTitles =
-            onflixSearchContext.searchTitles.slice(0, 7);
+       
+        // Giữ cách tìm kiếm đã hoạt động trong index-fast-baseline.js.
+        // Ưu tiên một truy vấn tên phim chính để tránh
+        // nhiều truy vấn đồng thời làm kết quả Onflix không ổn định.
+        const onflixSearchTitles = [query];
+
 
         console.info(TAG, "SEARCH CONTEXT:", {
             primaryTitle: onflixSearchContext.primaryTitle,
@@ -42827,10 +42830,12 @@ if (
         JSON.stringify(finalRequestedTitleVariants)
     );
 
-    const PHIMHDCS_DOMAINS = [
-    "https://filmhdc.com",
-    "https://phimhdcss.com"
+    
+const PHIMHDCS_DOMAINS = [
+    "https://phimhdcss.com",
+    "https://filmhdc.com"
 ];
+
 
 let BASE_URL = PHIMHDCS_DOMAINS[0];
 
@@ -43744,23 +43749,18 @@ async function phimhdcsAliasSearchWorker() {
 }
 
 
-const requestedPhimHDCSBaseTitles =
-    new Set(
-        [
-            movieName,
-            ...finalRequestedTitleVariants
-        ]
-            .map(value =>
-                normalizeTitle(value)
-                    .replace(
-                        /\s+(?:phan|mua|season|part|s)\s*0*\d+\s*$/i,
-                        ""
-                    )
-                    .replace(/\s+/g, " ")
-                    .trim()
+await Promise.all(
+    Array.from(
+        {
+            length: Math.min(
+                3,
+                phimhdcsAliasTasks.length
             )
-            .filter(Boolean)
-    );
+        },
+        () => phimhdcsAliasSearchWorker()
+    )
+);
+
 
 const hasExistingBaseSeriesCandidate =
     streamType === "series" &&
@@ -44059,14 +44059,17 @@ let selectedDetailUsesGlobalEpisode = false;
         // Nếu không có ứng viên khớp chính xác, vẫn giữ
         // toàn bộ cơ chế xác minh cũ để không bỏ sót alias.
 
-        const exactTitleDetailCandidates =
+        
+        // Ưu tiên ứng viên khớp chính xác hoặc khớp một phần
+        // đã được chấm điểm; không tải hàng loạt sequel không liên quan.
+        const relevantTitleDetailCandidates =
             rankedPhimhdcsCandidates.filter(
-                entry => entry.titleScore >= 1200
+                entry => entry.titleScore >= 600
             );
 
         const candidatesForDetail =
-            exactTitleDetailCandidates.length > 0
-                ? exactTitleDetailCandidates
+            relevantTitleDetailCandidates.length > 0
+                ? relevantTitleDetailCandidates
                 : rankedPhimhdcsCandidates;
 
         console.log(
@@ -44074,8 +44077,8 @@ let selectedDetailUsesGlobalEpisode = false;
             JSON.stringify({
                 totalCandidates:
                     rankedPhimhdcsCandidates.length,
-                exactTitleCandidates:
-                    exactTitleDetailCandidates.length,
+                relevantCandidates:
+                    relevantTitleDetailCandidates.length,
                 detailCandidates:
                     candidatesForDetail.length,
                 selectedTitles:
@@ -44086,6 +44089,7 @@ let selectedDetailUsesGlobalEpisode = false;
                     }))
             })
         );
+
 
         const candidateDetailResults =
             await Promise.allSettled(
