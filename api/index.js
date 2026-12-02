@@ -23022,7 +23022,6 @@ async function kkphimGetMetadataTitleVariants(
             {
                 ?item skos:altLabel ?label .
             }
-
 FILTER(
     LANG(?label) IN (
         "en", "vi", "ja", "zh", "ko",
@@ -23030,7 +23029,6 @@ FILTER(
     )
     && STRLEN(STR(?label)) >= 2
 )
-}
 ORDER BY
     IF(
         LANG(?label) = "vi",
