@@ -36885,7 +36885,108 @@ console.info(TAG, "IDENTITY VALIDATION:", {
         }))
 });
 
-candidatePool = identityMatchedCandidates;
+
+if (identityMatchedCandidates.length > 0) {
+
+    // Ưu tiên tuyệt đối các ứng viên đã vượt qua xác minh.
+    // Không thay đổi kết quả đang hoạt động, ví dụ Naruto.
+    candidatePool = identityMatchedCandidates;
+
+} else {
+
+    // Chỉ chạy fallback khi không có ứng viên nào vượt qua
+    // bộ xác minh tên chính xác.
+    const requestedTitles = [
+        query,
+        ...(Array.isArray(titleVariants) ? titleVariants : [])
+    ]
+        .map(title => onflixNormalizeText(title))
+        .filter(title => title.length >= 2);
+
+    const fallbackCandidates = availableCandidates
+        .map((item, index) => {
+
+            const candidateTitle =
+                onflixNormalizeText(item?.title || "");
+
+            if (!candidateTitle || !item?.url) {
+                return null;
+            }
+
+            const matchedTitle = requestedTitles.find(
+                requestedTitle =>
+                    candidateTitle === requestedTitle ||
+                    candidateTitle.includes(requestedTitle) ||
+                    requestedTitle.includes(candidateTitle)
+            );
+
+            if (!matchedTitle) {
+                return null;
+            }
+
+            const requestedYear = Number(movieYear) || 0;
+
+            const candidateYear =
+                Number(item.year) ||
+                Number(
+                    String(item.title || "").match(/\b(?:19|20)\d{2}\b/)?.[0]
+                ) ||
+                0;
+
+            // Không chọn ứng viên có năm lệch quá 1 năm
+            // khi cả hai phía đều có thông tin năm.
+            if (
+                requestedYear > 0 &&
+                candidateYear > 0 &&
+                Math.abs(requestedYear - candidateYear) > 1
+            ) {
+                return null;
+            }
+
+            const exactMatch =
+                candidateTitle === matchedTitle;
+
+            const yearMatch =
+                requestedYear > 0 &&
+                candidateYear > 0 &&
+                requestedYear === candidateYear;
+
+            return {
+                item,
+                index,
+                score:
+                    (exactMatch ? 100 : 50) +
+                    (yearMatch ? 20 : 0)
+            };
+        })
+        .filter(Boolean)
+        .sort((a, b) =>
+            b.score - a.score || a.index - b.index
+        );
+
+    candidatePool = fallbackCandidates.length
+        ? [fallbackCandidates[0].item]
+        : [];
+
+    console.warn(
+        TAG,
+        "IDENTITY FALLBACK:",
+        JSON.stringify({
+            query,
+            requestedYear: movieYear,
+            rejectedCount:
+                identityChecks.length -
+                identityMatchedCandidates.length,
+            fallbackCount: fallbackCandidates.length,
+            selected: candidatePool.map(item => ({
+                title: item.title,
+                year: item.year,
+                url: item.url
+            }))
+        })
+    );
+}
+
 
 // Tiếp tục lọc mùa trên những ứng viên đã xác minh danh tính.
 if (
