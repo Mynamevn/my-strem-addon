@@ -34337,12 +34337,32 @@ async function onflixLoad(url) {
         const html = String(page.body || "");
         const $ = cheerio.load(html);
 
-        const title = (
+                const title = (
             $("h1").first().text().trim() ||
             $('meta[property="og:title"]').attr("content") ||
             $("title").text().trim() ||
             detailUrl
         );
+
+        // Thu thập tên thay thế hiển thị ngay dưới tiêu đề Onflix.
+        // Ví dụ: tên Nhật, tên tiếng Anh, tên viết tắt và tên mùa.
+        const alternateTitleText =
+            $("h2").first().text().trim();
+
+        const alternateTitles = [
+            ...new Set(
+                [
+                    alternateTitleText,
+                    ...alternateTitleText.split(",")
+                ]
+                    .map(value =>
+                        String(value || "")
+                            .replace(/\s+/g, " ")
+                            .trim()
+                    )
+                    .filter(Boolean)
+            )
+        ];
 
         const poster = onflixAbsoluteUrl(
             $('meta[property="og:image"]').attr("content") ||
@@ -34467,6 +34487,7 @@ async function onflixLoad(url) {
             status: page.status,
             url: page.url || detailUrl,
             title,
+            alternateTitles,
             htmlLength: html.length,
             extractedLength: extracted.length,
             recordsFound: records.length,
@@ -34492,19 +34513,21 @@ async function onflixLoad(url) {
             );
         }
 
-        return {
+                return {
             provider: "onflix",
             action: "load",
             id: detailUrl,
             url: detailUrl,
             title,
             name: title,
+            alternateTitles,
             poster: poster || undefined,
             watchUrl,
             records,
             recordsFound: records.length,
             episodes
         };
+
     } catch (error) {
         console.error(
             "[ONFLIX] LOAD ERROR:",
