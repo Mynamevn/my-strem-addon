@@ -37156,7 +37156,7 @@ if (
                 .map(title =>
                     onflixNormalizeText(title)
                 )
-                .filter(title => title.length >= 16);
+                .filter(title => title.length >= 10);
 
         const detailChecks = await Promise.all(
             detailVerificationCandidates.map(async item => {
@@ -37251,8 +37251,92 @@ if (
             })
         );
 
+        
+        // Xếp hạng ứng viên theo tập thực tế có trên trang.
+        // Ưu tiên global episode đã được xác minh.
+        // Nếu trang không có global episode thì mới dùng local episode.
+
+        const requestedLocalEpisode = Math.max(
+            1,
+            Number(episodeNumber) || 1
+        );
+
+        const requestedGlobalEpisode =
+            seasonContext?.verified === true
+                ? Number(seasonContext.globalEpisode) || 0
+                : 0;
+
+        const rankedDetailChecks =
+            detailChecks.map(entry => {
+                const episodeNumbers = new Set(
+                    (
+                        Array.isArray(entry.detail?.episodes)
+                            ? entry.detail.episodes
+                            : []
+                    )
+                        .map(episode => Number(episode?.number))
+                        .filter(number =>
+                            Number.isFinite(number) &&
+                            number > 0
+                        )
+                );
+
+                const hasGlobalEpisode =
+                    requestedGlobalEpisode > 0 &&
+                    episodeNumbers.has(requestedGlobalEpisode);
+
+                const hasLocalEpisode =
+                    episodeNumbers.has(requestedLocalEpisode);
+
+                const episodeMode =
+                    hasGlobalEpisode
+                        ? "global"
+                        : hasLocalEpisode
+                            ? "season_local"
+                            : "unavailable";
+
+                return {
+                    ...entry,
+                    hasGlobalEpisode,
+                    hasLocalEpisode,
+                    episodeMode,
+                    episodePriority:
+                        hasGlobalEpisode
+                            ? 2
+                            : hasLocalEpisode
+                                ? 1
+                                : 0
+                };
+            });
+
+        console.info(
+            TAG,
+            "DETAIL CANDIDATE EPISODE RANKING:",
+            JSON.stringify({
+                requestedSeason: Number(seasonNumber),
+                requestedLocalEpisode,
+                requestedGlobalEpisode,
+                candidates: rankedDetailChecks.map(entry => ({
+                    title: entry.item?.title || "",
+                    accepted: entry.accepted,
+                    hasGlobalEpisode: entry.hasGlobalEpisode,
+                    hasLocalEpisode: entry.hasLocalEpisode,
+                    episodeMode: entry.episodeMode,
+                    episodePriority: entry.episodePriority,
+                    url: entry.item?.url || ""
+                }))
+            })
+        );
+
         const verifiedDetailCandidate =
-            detailChecks.find(entry => entry.accepted);
+            rankedDetailChecks
+                .filter(entry =>
+                    entry.accepted &&
+                    entry.episodePriority > 0
+                )
+                .sort((a, b) =>
+                    b.episodePriority - a.episodePriority
+                )[0] || null;
 
         if (verifiedDetailCandidate) {
 
@@ -37278,22 +37362,28 @@ if (
                     url:
                         verifiedDetailCandidate.item.url,
                     requestedSeason:
-                        Number(seasonNumber)
+                        Number(seasonNumber),
+                    requestedLocalEpisode,
+                    requestedGlobalEpisode,
+                    episodeMode:
+                        verifiedDetailCandidate.episodeMode
                 })
             );
 
         } else {
             console.warn(
                 TAG,
-                "NO DETAIL-VERIFIED SEASON CANDIDATE:",
+                "NO DETAIL-VERIFIED EPISODE CANDIDATE:",
                 JSON.stringify({
                     requestedSeason:
                         Number(seasonNumber),
-                    checked:
-                        detailChecks.length
+                    requestedLocalEpisode,
+                    requestedGlobalEpisode,
+                    checked: rankedDetailChecks.length
                 })
             );
         }
+
     }
 }
 
@@ -37452,76 +37542,83 @@ try {
     );
 
     
-    // Kiểm tra trang Onflix đang dùng có phải trang riêng
-    // của đúng mùa yêu cầu hay không.
-    const onflixSeasonPageStatus =
-        movinaGetSeasonMatchStatus(
-            [
-                candidate?.title,
-                candidate?.url,
-                candidate?.slug,
-                detail?.title,
-                ...(Array.isArray(detail?.alternateTitles)
-                    ? detail.alternateTitles
-                    : [])
-            ],
-            seasonNumber
+    
+    // Chọn số tập dựa trên những tập thực sự tồn tại
+    // trong trang Onflix đã được xác minh.
+
+    const requestedLocalEpisode = Math.max(
+        1,
+        Number(episodeNumber) || 1
+    );
+
+    const requestedGlobalEpisode =
+        seasonContext?.verified === true
+            ? Number(seasonContext.globalEpisode) || 0
+            : 0;
+
+    const availableEpisodeNumbers = new Set(
+        episodes
+            .map(episode => Number(episode?.number))
+            .filter(number =>
+                Number.isFinite(number) &&
+                number > 0
+            )
+    );
+
+    const hasGlobalEpisode =
+        Number(seasonNumber) > 1 &&
+        requestedGlobalEpisode > 0 &&
+        availableEpisodeNumbers.has(
+            requestedGlobalEpisode
         );
 
-    const onflixUsesSeasonSpecificPage =
-        onflixSeasonPageStatus === "match";
+    const hasLocalEpisode =
+        availableEpisodeNumbers.has(
+            requestedLocalEpisode
+        );
+
+    let episodeNumberingMode = "";
+
+    if (hasGlobalEpisode) {
+
+        targetEpisode = requestedGlobalEpisode;
+        episodeNumberingMode = "global";
+
+    } else if (hasLocalEpisode) {
+
+        targetEpisode = requestedLocalEpisode;
+        episodeNumberingMode = "season_local";
+
+    } else {
+
+        console.warn(
+            TAG,
+            "REQUESTED EPISODE NOT AVAILABLE ON DETAIL PAGE:",
+            JSON.stringify({
+                requestedSeason: Number(seasonNumber),
+                requestedLocalEpisode,
+                requestedGlobalEpisode,
+                availableEpisodes:
+                    [...availableEpisodeNumbers].sort(
+                        (a, b) => a - b
+                    )
+            })
+        );
+
+        return [];
+    }
 
     console.info(
         TAG,
         "EPISODE NUMBERING MODE:",
         JSON.stringify({
             requestedSeason: Number(seasonNumber),
-            requestedEpisode: Number(episodeNumber),
-            seasonPageStatus: onflixSeasonPageStatus,
-            mode: onflixUsesSeasonSpecificPage
-                ? "season_local"
-                : "global"
+            requestedEpisode: requestedLocalEpisode,
+            globalEpisode: requestedGlobalEpisode || null,
+            selectedTargetEpisode: targetEpisode,
+            mode: episodeNumberingMode
         })
     );
-
-    // Chỉ chuyển sang số tập toàn series khi trang Onflix
-    // KHÔNG phải trang riêng của đúng mùa yêu cầu.
-    if (
-        Number(seasonNumber) > 1 &&
-        !onflixUsesSeasonSpecificPage
-    ) {
-        if (
-            seasonContext?.verified === true &&
-            Number(seasonContext.globalEpisode) > 0
-        ) {
-            targetEpisode =
-                Number(seasonContext.globalEpisode);
-
-            console.info(
-                TAG,
-                "VERIFIED GLOBAL EPISODE:",
-                JSON.stringify({
-                    season: Number(seasonNumber),
-                    episode: Number(episodeNumber),
-                    globalEpisode: targetEpisode,
-                    previousSeasonCounts:
-                        seasonContext.previousSeasonCounts
-                })
-            );
-        } else {
-            console.warn(
-                TAG,
-                "GLOBAL EPISODE NOT VERIFIED — REFUSING WRONG EPISODE",
-                JSON.stringify({
-                    seasonNumber,
-                    episodeNumber
-                })
-            );
-
-            return [];
-        }
-    }
-
 
     selected = episodes.find(
         episode =>
