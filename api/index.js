@@ -42605,7 +42605,8 @@ async function scrapePhimHDCS(
     streamType = "movie",
     titleVariants = [],
     imdbId = "",
-    seasonContext = null
+    seasonContext = null,
+    requestedDescription = ""
 ) {
 
     const streams = [];
@@ -42624,7 +42625,10 @@ async function scrapePhimHDCS(
     // =====================================================
 
     const normalizedPhimhdcsImdbId =
-        String(imdbId || "").trim().toLowerCase();
+    String(imdbId || "").trim().toLowerCase();
+
+// Chỉ lưu khi PhimAPI trả về IMDb ID trùng chính xác.
+let phimhdcsVerifiedImdbId = "";
 
     if (/^tt\d+$/i.test(normalizedPhimhdcsImdbId)) {
         const imdbLookupStartedAt = Date.now();
@@ -42727,15 +42731,24 @@ async function scrapePhimHDCS(
                     Number(seasonNumber) > 0 &&
                     phimApiSeason === Number(seasonNumber);
 
-                if (
-                    phimApiItem.slug &&
-                                        imdbMatches &&
-                    typeMatches &&
-                    (
-                        yearMatches ||
-                        phimApiSeasonMatches
-                    )
-                ) {
+                const exactImdbMatch =
+    candidateImdbId === normalizedPhimhdcsImdbId &&
+    /^tt\d+$/i.test(candidateImdbId);
+
+if (
+    phimApiItem.slug &&
+    imdbMatches &&
+    typeMatches &&
+    (
+        yearMatches ||
+        phimApiSeasonMatches ||
+        exactImdbMatch
+    )
+) {
+    if (exactImdbMatch) {
+        phimhdcsVerifiedImdbId = candidateImdbId;
+    }
+
                     requestedTitleVariants.push(
                         phimApiItem.name,
                         phimApiItem.origin_name,
@@ -43448,22 +43461,89 @@ function isPhimHDCSUrl(value) {
 // Ưu tiên filmhdc.com trước phimhdcss.com.
 // ====================================================
 
-const phimhdcsSearchKeywords = [
-    ...new Set(
-        finalRequestedTitleVariants
-            .map(value =>
-                String(value || "")
-                    .replace(/\s+/g, " ")
-                    .trim()
+
+const phimhdcsSearchKeywords = (() => {
+    const requestedSeason =
+        streamType === "series"
+            ? Number(seasonNumber) || 0
+            : 0;
+
+    // Tách hậu tố mùa/phần để lấy tên series gốc.
+    const baseTitles = [
+        ...new Set(
+            finalRequestedTitleVariants
+                .map(value =>
+                    String(value || "")
+                        .replace(
+                            /\s*[\[(]?\s*(?:ph[aâ]n|m[uù]a|season|s)\s*0*\d+\s*[\])]?\s*$/i,
+                            ""
+                        )
+                        .replace(
+                            /\s+\d{1,2}(?:st|nd|rd|th)\s+season\s*$/i,
+                            ""
+                        )
+                        .replace(/\s+/g, " ")
+                        .trim()
+                )
+                .filter(value => value.length >= 3)
+        )
+    ].slice(0, 2);
+
+    // Những alias đã có số mùa trùng với Stremio được ưu tiên.
+    const exactSeasonAliases =
+        requestedSeason > 0
+            ? finalRequestedTitleVariants.filter(
+                value =>
+                    movinaDetectSeasonNumber([value]) ===
+                    requestedSeason
             )
-            .filter(value => value.length >= 3)
-    )
-]
-    .filter(value =>
-        normalizeTitle(value) !==
-        normalizeTitle(movieName)
-    )
-    .slice(0, 8);
+            : [];
+
+    // Sinh thêm cách ghi mùa theo định dạng phổ biến.
+    const generatedSeasonAliases =
+        requestedSeason > 0
+            ? baseTitles.flatMap(base =>
+                movinaBuildSeasonSearchVariants(
+                    base,
+                    requestedSeason
+                ).slice(0, 4)
+            )
+            : [];
+
+    // Một số website đặt tên phần đầu của toàn bộ series
+    // là "Phần 1" hoặc "Part 1", dù Stremio chia nhiều Season.
+    const continuousSeriesAliases =
+        streamType === "series"
+            ? baseTitles.flatMap(base => [
+                `${base} Phần 1`,
+                `${base} Part 1`
+            ])
+            : [];
+
+    const keywords = [
+        ...exactSeasonAliases,
+        ...generatedSeasonAliases,
+        ...continuousSeriesAliases,
+        ...finalRequestedTitleVariants
+    ];
+
+    return [
+        ...new Set(
+            keywords
+                .map(value =>
+                    String(value || "")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                )
+                .filter(value => value.length >= 3)
+                .filter(value =>
+                    normalizeTitle(value) !==
+                    normalizeTitle(movieName)
+                )
+        )
+    ].slice(0, 16);
+})();
+
 
 console.log(
     "[PHIMHDCS] MULTI-ALIAS SEARCH START:",
@@ -43764,6 +43844,10 @@ let selectedScore = -Infinity;
 let selectedDetailHtml = "";
 let selectedDetailUrl = "";
 
+// Trang Detail có danh sách tập liên tục của toàn series,
+// không đồng nhất số phần trên website với Season Stremio.
+let selectedDetailUsesGlobalEpisode = false;
+
         // Tải trang chi tiết của các ứng viên để lấy tên thay thế.
         // Không dùng tên hiển thị trên kết quả tìm kiếm làm căn cứ duy nhất.
 
@@ -44018,10 +44102,22 @@ console.log(
                             );
                     });
 
-                    return {
+                    const detailDescription = String(
+    page('meta[property="og:description"]').attr("content") ||
+    page('meta[name="description"]').attr("content") ||
+    page(".movie-description, .film-description, .description")
+        .first()
+        .text() ||
+    ""
+)
+    .replace(/\s+/g, " ")
+    .trim();
+
+return {
     candidate,
     html,
     aliases,
+    description: detailDescription,
     detailUrl: successfulDetailUrl,
     year:
         detailYear ||
@@ -44141,6 +44237,7 @@ if (streamType === "series") {
 // Ngăn chọn nhầm sequel / phần phim khác.
 // ====================================================
 
+
 function phimhdcsExtractInstallment(value) {
     const detectedSeason =
         movinaDetectSeasonNumber([value]);
@@ -44162,7 +44259,6 @@ function phimhdcsExtractInstallment(value) {
         return Number(namedPart[1]) || 0;
     }
 
-    // Phần phim ghi số ở cuối tên.
     const numericSuffix = normalized.match(
         /\b(\d+)$/
     );
@@ -44198,11 +44294,110 @@ const candidateInstallment =
     candidateSeasonForGuard ||
     phimhdcsExtractInstallment(candidate.title);
 
+// -----------------------------------------------------
+// XÁC MINH TRANG CÓ DANH SÁCH TẬP TOÀN SERIES
+// Không suy luận chỉ từ chữ "Phần 1".
+// Phải có tập đầu và tập global được xác minh.
+// -----------------------------------------------------
+
+function phimhdcsHasGlobalEpisodeList(
+    html,
+    expectedGlobalEpisode
+) {
+    const expected =
+        Number(expectedGlobalEpisode) || 0;
+
+    if (
+        !html ||
+        expected <= 0 ||
+        expected <= Number(episodeNumber || 0)
+    ) {
+        return false;
+    }
+
+    const page = cheerio.load(String(html));
+    const episodeNumbers = new Set();
+
+    page("a[href]").each(function () {
+        const node = page(this);
+
+        const href = String(
+            node.attr("href") || ""
+        ).trim();
+
+        if (
+            !/\/tap-(?:full|\d+)(?:[-/?#]|$)/i.test(href)
+        ) {
+            return;
+        }
+
+        const name = String(
+            node.attr("title") ||
+            node.text() ||
+            ""
+        ).trim();
+
+        const number =
+            extractEpisodeNumber(name) ||
+            extractEpisodeNumber(href);
+
+        if (number > 0) {
+            episodeNumbers.add(number);
+        }
+    });
+
+    if (
+        !episodeNumbers.has(1) ||
+        !episodeNumbers.has(expected)
+    ) {
+        return false;
+    }
+
+    // Cho phép một số tập bị thiếu trên website,
+    // nhưng phải có độ phủ đủ lớn để tránh nhận nhầm
+    // trang chỉ chứa một mùa riêng lẻ.
+    const coverage =
+        episodeNumbers.size / expected;
+
+    const isContinuousSeries =
+        coverage >= 0.70;
+
+    console.log(
+        "[PHIMHDCS] GLOBAL SERIES PAGE INSPECTION:",
+        JSON.stringify({
+            expectedGlobalEpisode: expected,
+            episodeCount: episodeNumbers.size,
+            hasEpisode1: episodeNumbers.has(1),
+            hasGlobalEpisode: episodeNumbers.has(expected),
+            coverage,
+            isContinuousSeries
+        })
+    );
+
+    return isContinuousSeries;
+}
+
+const expectedGlobalEpisode =
+    seasonContext?.verified === true
+        ? Number(seasonContext.globalEpisode) || 0
+        : 0;
+
+const candidateUsesGlobalEpisode =
+    streamType === "series" &&
+    requestedSeasonForGuard > 1 &&
+    candidateInstallment > 0 &&
+    candidateInstallment !== requestedSeasonForGuard &&
+    phimhdcsHasGlobalEpisodeList(
+        detail.html,
+        expectedGlobalEpisode
+    );
+
 const installmentMismatch =
     requestedSeasonForGuard > 1
         ? (
             candidateInstallment > 0 &&
-            candidateInstallment !== requestedSeasonForGuard
+            candidateInstallment !== requestedSeasonForGuard &&
+            !candidateUsesGlobalEpisode
         )
         : (
             requestedInstallments.length > 0
@@ -44223,6 +44418,7 @@ if (installmentMismatch) {
             candidateTitle: candidate.title,
             candidateInstallment,
             candidateSeasonForGuard,
+            expectedGlobalEpisode,
             url: candidate.url
         })
     );
@@ -44230,19 +44426,114 @@ if (installmentMismatch) {
     continue;
 }
 
-// Năm phát hành là điều kiện loại trừ,
-// không chỉ là điểm cộng/trừ.
-if (
+if (candidateUsesGlobalEpisode) {
+    console.log(
+        "[PHIMHDCS] CONTINUOUS SERIES PAGE ACCEPTED:",
+        JSON.stringify({
+            candidateTitle: candidate.title,
+            websitePart: candidateInstallment,
+            requestedSeason: requestedSeasonForGuard,
+            globalEpisode: expectedGlobalEpisode
+        })
+    );
+}
+
+
+// ====================================================
+// IDENTITY CONFIRMATION
+// IMDb ID > DESCRIPTION > YEAR
+// ====================================================
+
+const requestedDescriptionText = String(
+    requestedDescription || ""
+)
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d");
+
+const candidateDescriptionText = String(
+    detail.description || ""
+)
+    .toLowerCase()
+    .normalize("NFD")
+    .replace(/[\u0300-\u036f]/g, "")
+    .replace(/đ/g, "d");
+
+function getDescriptionTokens(value) {
+    return new Set(
+        String(value || "")
+            .replace(/[^\p{L}\p{N}]+/gu, " ")
+            .split(/\s+/)
+            .filter(word => word.length >= 4)
+    );
+}
+
+const requestedDescriptionTokens =
+    getDescriptionTokens(requestedDescriptionText);
+
+const candidateDescriptionTokens =
+    getDescriptionTokens(candidateDescriptionText);
+
+let sharedDescriptionTokens = 0;
+
+for (const token of requestedDescriptionTokens) {
+    if (candidateDescriptionTokens.has(token)) {
+        sharedDescriptionTokens++;
+    }
+}
+
+const descriptionSimilarity =
+    Math.min(
+        requestedDescriptionTokens.size,
+        candidateDescriptionTokens.size
+    ) > 0
+        ? sharedDescriptionTokens /
+          Math.min(
+              requestedDescriptionTokens.size,
+              candidateDescriptionTokens.size
+          )
+        : 0;
+
+// Mô tả chỉ được coi là bằng chứng hỗ trợ
+// khi có ít nhất 4 từ nội dung trùng nhau.
+const descriptionMatches =
+    sharedDescriptionTokens >= 4 &&
+    descriptionSimilarity >= 0.25;
+
+// IMDb phải trùng chính xác và tên/alias
+// của trang chi tiết phải khớp chính xác.
+const verifiedByImdb =
+    phimhdcsVerifiedImdbId === normalizedPhimhdcsImdbId &&
+    /^tt\d+$/i.test(phimhdcsVerifiedImdbId) &&
+    titleScore >= 1200;
+
+// Nếu không có IMDb xác nhận, mô tả chỉ hỗ trợ
+// khi tên/alias trang chi tiết cũng đã khớp.
+const verifiedByDescription =
+    descriptionMatches &&
+    titleScore >= 600;
+
+const yearDifference =
     Number(movieYear) > 0 &&
-    Number(detail.year) > 0 &&
-    Math.abs(
-        Number(detail.year) -
-        Number(movieYear)
-    ) > 1 &&
+    Number(detail.year) > 0
+        ? Math.abs(
+            Number(detail.year) -
+            Number(movieYear)
+        )
+        : 0;
+
+const yearMismatch =
+    yearDifference > 1 &&
     !(
         requestedSeasonForGuard > 1 &&
         candidateSeasonForGuard === requestedSeasonForGuard
-    )
+    );
+
+if (
+    yearMismatch &&
+    !verifiedByImdb &&
+    !verifiedByDescription
 ) {
     console.log(
         "[PHIMHDCS] CANDIDATE REJECTED — WRONG YEAR:",
@@ -44251,12 +44542,30 @@ if (
             requestedYear: movieYear,
             candidateTitle: candidate.title,
             candidateYear: detail.year,
+            imdbVerified: verifiedByImdb,
+            descriptionMatches,
+            sharedDescriptionTokens,
+            descriptionSimilarity,
             url: candidate.url
         })
     );
 
     continue;
 }
+
+console.log(
+    "[PHIMHDCS] IDENTITY EVIDENCE:",
+    JSON.stringify({
+        titleScore,
+        imdbVerified: verifiedByImdb,
+        descriptionMatches,
+        sharedDescriptionTokens,
+        descriptionSimilarity,
+        requestedYear: movieYear,
+        candidateYear: detail.year,
+        yearMismatch
+    })
+);
 
 console.log(
     "[PHIMHDCS] CANDIDATE IDENTITY GUARD PASS:",
@@ -44269,11 +44578,21 @@ console.log(
     })
 );
 
-            let score =
-                titleScore;
+            let score = titleScore;
 
-            // Năm chỉ dùng để phân biệt các phim cùng tên.
-            if (movieYear > 0 && detail.year > 0) {
+// IMDb trùng chính xác là bằng chứng ưu tiên cao.
+if (verifiedByImdb) {
+    score += 10000;
+}
+
+// Mô tả khớp giúp củng cố ứng viên.
+if (descriptionMatches) {
+    score += 1500;
+}
+
+// Năm chỉ dùng để phân biệt các ứng viên
+// khi không có bằng chứng định danh mạnh hơn.
+if (movieYear > 0 && detail.year > 0) {
 
                 if (
                     Number(detail.year) ===
@@ -44302,23 +44621,26 @@ console.log(
             );
 
             if (
-                score > selectedScore
-            ) {
+    score > selectedScore
+) {
 
-                selectedScore =
-                    score;
+    selectedScore =
+        score;
 
-                selectedMovie =
-    candidate;
+    selectedMovie =
+        candidate;
 
-selectedDetailHtml =
-    detail.html;
+    selectedDetailHtml =
+        detail.html;
 
-selectedDetailUrl =
-    detail.detailUrl ||
-    candidate.url;
+    selectedDetailUrl =
+        detail.detailUrl ||
+        candidate.url;
 
-            }
+    selectedDetailUsesGlobalEpisode =
+        candidateUsesGlobalEpisode;
+
+}
 
         }
 
@@ -44851,23 +45173,27 @@ const selectedDetailTitle =
     String(selectedDetailHtml || "");
 
 const selectedDetailSeason =
-    movinaDetectSeasonNumber([
-        selectedMovie?.title,
-        selectedMovie?.name,
-        selectedDetailUrl,
-        selectedDetailTitle.match(
-            /<title[^>]*>([\s\S]*?)<\/title>/i
-        )?.[1],
-        selectedDetailTitle.match(
-            /<h1[^>]*>([\s\S]*?)<\/h1>/i
-        )?.[1]
-    ]);
+    selectedDetailUsesGlobalEpisode
+        ? 0
+        : movinaDetectSeasonNumber([
+            selectedMovie?.title,
+            selectedMovie?.name,
+            selectedDetailUrl,
+            selectedDetailTitle.match(
+                /<title[^>]*>([\s\S]*?)<\/title>/i
+            )?.[1],
+            selectedDetailTitle.match(
+                /<h1[^>]*>([\s\S]*?)<\/h1>/i
+            )?.[1]
+        ]);
 
 console.log(
     "[PHIMHDCS] SELECTED DETAIL SEASON:",
     {
         requestedSeason: Number(seasonNumber) || 0,
         selectedDetailSeason,
+        usesGlobalEpisode:
+            selectedDetailUsesGlobalEpisode,
         selectedTitle: selectedMovie?.title || "",
         selectedDetailUrl
     }
@@ -50137,7 +50463,11 @@ return await scrapePhimHDCS(
         resolvedMetadata,
         seasonNumber,
         episodeNumber
-    )
+    ),
+    resolvedMetadata?.description ||
+    resolvedMetadata?.plot ||
+    resolvedMetadata?.overview ||
+    ""
 );
 
 })()
