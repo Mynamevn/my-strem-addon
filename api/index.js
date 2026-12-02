@@ -37451,7 +37451,45 @@ try {
         Number(episodeNumber) || 1
     );
 
-    if (Number(seasonNumber) > 1) {
+    
+    // Kiểm tra trang Onflix đang dùng có phải trang riêng
+    // của đúng mùa yêu cầu hay không.
+    const onflixSeasonPageStatus =
+        movinaGetSeasonMatchStatus(
+            [
+                candidate?.title,
+                candidate?.url,
+                candidate?.slug,
+                detail?.title,
+                ...(Array.isArray(detail?.alternateTitles)
+                    ? detail.alternateTitles
+                    : [])
+            ],
+            seasonNumber
+        );
+
+    const onflixUsesSeasonSpecificPage =
+        onflixSeasonPageStatus === "match";
+
+    console.info(
+        TAG,
+        "EPISODE NUMBERING MODE:",
+        JSON.stringify({
+            requestedSeason: Number(seasonNumber),
+            requestedEpisode: Number(episodeNumber),
+            seasonPageStatus: onflixSeasonPageStatus,
+            mode: onflixUsesSeasonSpecificPage
+                ? "season_local"
+                : "global"
+        })
+    );
+
+    // Chỉ chuyển sang số tập toàn series khi trang Onflix
+    // KHÔNG phải trang riêng của đúng mùa yêu cầu.
+    if (
+        Number(seasonNumber) > 1 &&
+        !onflixUsesSeasonSpecificPage
+    ) {
         if (
             seasonContext?.verified === true &&
             Number(seasonContext.globalEpisode) > 0
@@ -37483,6 +37521,7 @@ try {
             return [];
         }
     }
+
 
     selected = episodes.find(
         episode =>
