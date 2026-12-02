@@ -43913,250 +43913,275 @@ let selectedDetailUsesGlobalEpisode = false;
             }
         }
 
+        
+        // Ưu tiên ứng viên có tên khớp chính xác sau khi
+        // chuẩn hóa hậu tố mùa/phần.
+        // Không loại ứng viên ở bước này; việc xác minh
+        // IMDb, năm, mô tả và loại nội dung vẫn giữ nguyên.
+
+        const rankedPhimhdcsCandidates =
+            uniqueCandidates
+                .map((candidate, index) => ({
+                    candidate,
+                    index,
+                    titleScore: getAliasMatchScore(
+                        candidate.title
+                    )
+                }))
+                .sort((a, b) =>
+                    (b.titleScore - a.titleScore) ||
+                    (a.index - b.index)
+                );
+
+        console.log(
+            "[PHIMHDCS] RANKED SEARCH CANDIDATES:",
+            JSON.stringify(
+                rankedPhimhdcsCandidates.map(entry => ({
+                    title: entry.candidate.title,
+                    titleScore: entry.titleScore,
+                    url: entry.candidate.url
+                }))
+            )
+        );
+
         const candidateDetailResults =
             await Promise.allSettled(
-                uniqueCandidates.map(candidate =>
-    withPhimhdcsDetailLimit(async () => {
+                rankedPhimhdcsCandidates.map(({ candidate }) =>
+                    withPhimhdcsDetailLimit(async () => {
 
-                    const candidateStartedAt = Date.now();
-
-                    console.log(
-                        "[PHIMHDCS] DETAIL REQUEST START:",
-                        JSON.stringify({
-                            title: candidate.title || "",
-                            url: candidate.url
-                        })
-                    );
-
-                    const candidateParsedUrl =
-                        new URL(candidate.url);
-
-                    const detailOrigins = [
-                        BASE_URL,
-                        ...PHIMHDCS_DOMAINS
-                    ].filter(
-                        (origin, index, list) =>
-                            list.indexOf(origin) === index
-                    );
-
-                    let response = null;
-                    let html = "";
-                    let lastDetailError = null;
-                    let successfulDetailUrl = "";
-
-                    for (const detailOrigin of detailOrigins) {
-                        const detailUrl =
-                            detailOrigin +
-                            candidateParsedUrl.pathname +
-                            candidateParsedUrl.search +
-                            candidateParsedUrl.hash;
+                        const candidateStartedAt = Date.now();
 
                         console.log(
-                            "[PHIMHDCS] DETAIL ATTEMPT START:",
+                            "[PHIMHDCS] DETAIL REQUEST START:",
                             JSON.stringify({
                                 title: candidate.title || "",
-                                url: detailUrl
+                                url: candidate.url
                             })
                         );
 
-                        try {                       
+                        const candidateParsedUrl =
+                            new URL(candidate.url);
 
-const detailAttemptStartedAt = Date.now();
+                        const detailOrigins = [
+                            BASE_URL,
+                            ...PHIMHDCS_DOMAINS
+                        ].filter(
+                            (origin, index, list) =>
+                                list.indexOf(origin) === index
+                        );
 
-console.log(
-    "[PHIMHDCS] DETAIL HTTP DISPATCH:",
-    JSON.stringify({
-        title: candidate.title || "",
-        url: detailUrl,
-        origin: detailOrigin,
-        timeout: 6000
-    })
-);
+                        let response = null;
+                        let html = "";
+                        let lastDetailError = null;
+                        let successfulDetailUrl = "";
 
-// QUAN TRỌNG: dùng response đã khai báo ở bên ngoài.
-// Không đổi thành const response hoặc let response.
-response = await axios.get(
-    detailUrl,
-    {
-        headers: {
-            "User-Agent":
-                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
-            "Referer": detailOrigin + "/",
-            "Accept":
-                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
-            "Accept-Language":
-                "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
-        },
-        timeout: 6000,
-        maxRedirects: 5,
-        validateStatus: status =>
-            status >= 200 && status < 400
-    }
-);
+                        for (const detailOrigin of detailOrigins) {
+                            const detailUrl =
+                                detailOrigin +
+                                candidateParsedUrl.pathname +
+                                candidateParsedUrl.search +
+                                candidateParsedUrl.hash;
 
-console.log(
-    "[PHIMHDCS] DETAIL HTTP RESPONSE:",
-    JSON.stringify({
-        title: candidate.title || "",
-        url: detailUrl,
-        status: response.status,
-        elapsedMs: Date.now() - detailAttemptStartedAt,
-        contentType:
-            response.headers?.["content-type"] || "",
-        contentLength:
-            String(response.data || "").length
-    })
-);
+                            console.log(
+                                "[PHIMHDCS] DETAIL ATTEMPT START:",
+                                JSON.stringify({
+                                    title: candidate.title || "",
+                                    url: detailUrl
+                                })
+                            );
 
-                            html = String(response.data || "");
-                            successfulDetailUrl =
-                                response.request?.res?.responseUrl ||
-                                detailUrl;
+                            try {
+                                const detailAttemptStartedAt = Date.now();
 
-                            if (html.length > 500) {
                                 console.log(
-                                    "[PHIMHDCS] DETAIL ATTEMPT COMPLETE:",
+                                    "[PHIMHDCS] DETAIL HTTP DISPATCH:",
                                     JSON.stringify({
                                         title: candidate.title || "",
-                                        requestedUrl: detailUrl,
-                                        resolvedUrl: successfulDetailUrl,
+                                        url: detailUrl,
+                                        origin: detailOrigin,
+                                        timeout: 6000
+                                    })
+                                );
+
+                                response = await axios.get(
+                                    detailUrl,
+                                    {
+                                        headers: {
+                                            "User-Agent":
+                                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/124.0.0.0 Safari/537.36",
+                                            "Referer": detailOrigin + "/",
+                                            "Accept":
+                                                "text/html,application/xhtml+xml,application/xml;q=0.9,*/*;q=0.8",
+                                            "Accept-Language":
+                                                "vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7"
+                                        },
+                                        timeout: 6000,
+                                        maxRedirects: 5,
+                                        validateStatus: status =>
+                                            status >= 200 && status < 400
+                                    }
+                                );
+
+                                console.log(
+                                    "[PHIMHDCS] DETAIL HTTP RESPONSE:",
+                                    JSON.stringify({
+                                        title: candidate.title || "",
+                                        url: detailUrl,
                                         status: response.status,
-                                        htmlLength: html.length,
+                                        elapsedMs:
+                                            Date.now() - detailAttemptStartedAt,
+                                        contentType:
+                                            response.headers?.["content-type"] || "",
+                                        contentLength:
+                                            String(response.data || "").length
+                                    })
+                                );
+
+                                html = String(response.data || "");
+
+                                successfulDetailUrl =
+                                    response.request?.res?.responseUrl ||
+                                    detailUrl;
+
+                                if (html.length > 500) {
+                                    console.log(
+                                        "[PHIMHDCS] DETAIL ATTEMPT COMPLETE:",
+                                        JSON.stringify({
+                                            title: candidate.title || "",
+                                            requestedUrl: detailUrl,
+                                            resolvedUrl: successfulDetailUrl,
+                                            status: response.status,
+                                            htmlLength: html.length,
+                                            elapsedMs:
+                                                Date.now() - candidateStartedAt
+                                        })
+                                    );
+
+                                    break;
+                                }
+
+                                lastDetailError = new Error(
+                                    "Detail response quá ngắn: " +
+                                    html.length +
+                                    " bytes"
+                                );
+
+                            } catch (detailError) {
+                                lastDetailError = detailError;
+
+                                console.error(
+                                    "[PHIMHDCS] DETAIL ATTEMPT FAILED:",
+                                    JSON.stringify({
+                                        title: candidate.title || "",
+                                        url: detailUrl,
+                                        status:
+                                            detailError?.response?.status || 0,
+                                        code: detailError?.code || "",
+                                        message:
+                                            detailError?.message ||
+                                            String(detailError),
                                         elapsedMs:
                                             Date.now() - candidateStartedAt
                                     })
                                 );
-
-                                break;
                             }
-
-                            lastDetailError = new Error(
-                                "Detail response quá ngắn: " +
-                                html.length +
-                                " bytes"
-                            );
-
-                        } catch (detailError) {
-                            lastDetailError = detailError;
-
-                            console.error(
-                                "[PHIMHDCS] DETAIL ATTEMPT FAILED:",
-                                JSON.stringify({
-                                    title: candidate.title || "",
-                                    url: detailUrl,
-                                    status:
-                                        detailError?.response?.status || 0,
-                                    code: detailError?.code || "",
-                                    message:
-                                        detailError?.message ||
-                                        String(detailError),
-                                    elapsedMs:
-                                        Date.now() - candidateStartedAt
-                                })
-                            );
                         }
-                    }
 
-                    if (!response || html.length <= 500) {
-                        throw lastDetailError ||
-                            new Error(
-                                "Không tải được trang Detail từ cả hai domain"
-                            );
-                    }
-
-                    console.log(
-                        "[PHIMHDCS] DETAIL REQUEST COMPLETE:",
-                        JSON.stringify({
-                            title: candidate.title || "",
-                            url: successfulDetailUrl,
-                            status: response.status,
-                            htmlLength: html.length,
-                            elapsedMs:
-                                Date.now() - candidateStartedAt
-                        })
-                    );
-
-                    const page =
-                        cheerio.load(html);
-
-                    const aliases = [];
-                    addAlias(candidate.title);
-
-                    function addAlias(value) {
-                        const clean =
-                            String(value || "")
-                                .replace(/\s+/g, " ")
-                                .trim();
-
-                        if (
-                            clean &&
-                            clean.length >= 3 &&
-                            !aliases.includes(clean)
-                        ) {
-                            aliases.push(clean);
+                        if (!response || html.length <= 500) {
+                            throw lastDetailError ||
+                                new Error(
+                                    "Không tải được trang Detail từ cả hai domain"
+                                );
                         }
-                    }
 
-                    // Tiêu đề chính và tiêu đề gốc.
-                    page("h1, h2").each(function () {
-                        addAlias(page(this).text());
-                    });
+                        console.log(
+                            "[PHIMHDCS] DETAIL REQUEST COMPLETE:",
+                            JSON.stringify({
+                                title: candidate.title || "",
+                                url: successfulDetailUrl,
+                                status: response.status,
+                                htmlLength: html.length,
+                                elapsedMs:
+                                    Date.now() - candidateStartedAt
+                            })
+                        );
 
-                    // Metadata tiêu đề.
-                    addAlias(
-                        page('meta[property="og:title"]')
-                            .attr("content")
-                    );
+                        const page =
+                            cheerio.load(html);
 
-                    addAlias(
-                        page("title").text()
-                    );
+                        const aliases = [];
 
-                    // Từ khóa phim: tên tiếng Việt, tiếng Anh,
-                    // tên gốc và các tên phát hành khác.
-                    page('a[href*="/tu-khoa/"]').each(
-                        function () {
+                        function addAlias(value) {
+                            const clean =
+                                String(value || "")
+                                    .replace(/\s+/g, " ")
+                                    .trim();
+
+                            if (
+                                clean &&
+                                clean.length >= 3 &&
+                                !aliases.includes(clean)
+                            ) {
+                                aliases.push(clean);
+                            }
+                        }
+
+                        addAlias(candidate.title);
+
+                        page("h1, h2").each(function () {
                             addAlias(page(this).text());
-                        }
-                    );
+                        });
 
-                    let detailYear = 0;
+                        addAlias(
+                            page('meta[property="og:title"]')
+                                .attr("content")
+                        );
 
-                    // Ưu tiên năm xuất hiện trong tiêu đề gốc.
-                    page("h1, h2").each(function () {
-                        if (detailYear > 0) return;
+                        addAlias(page("title").text());
 
-                        detailYear =
-                            extractYear(
-                                page(this).text()
-                            );
-                    });
+                        page('a[href*="/tu-khoa/"]').each(
+                            function () {
+                                addAlias(page(this).text());
+                            }
+                        );
 
-                    const detailDescription = String(
-    page('meta[property="og:description"]').attr("content") ||
-    page('meta[name="description"]').attr("content") ||
-    page(".movie-description, .film-description, .description")
-        .first()
-        .text() ||
-    ""
-)
-    .replace(/\s+/g, " ")
-    .trim();
+                        let detailYear = 0;
 
-return {
-    candidate,
-    html,
-    aliases,
-    description: detailDescription,
-    detailUrl: successfulDetailUrl,
-    year:
-        detailYear ||
-        candidate.year ||
-        0
-};
+                        page("h1, h2").each(function () {
+                            if (detailYear > 0) return;
 
-                }))
+                            detailYear =
+                                extractYear(
+                                    page(this).text()
+                                );
+                        });
+
+                        const detailDescription = String(
+                            page('meta[property="og:description"]').attr("content") ||
+                            page('meta[name="description"]').attr("content") ||
+                            page(".movie-description, .film-description, .description")
+                                .first()
+                                .text() ||
+                            ""
+                        )
+                            .replace(/\s+/g, " ")
+                            .trim();
+
+                        return {
+                            candidate,
+                            html,
+                            aliases,
+                            description: detailDescription,
+                            detailUrl: successfulDetailUrl,
+                            year:
+                                detailYear ||
+                                candidate.year ||
+                                0
+                        };
+                    })
+                )
             );
+
 
         for (
             const result of candidateDetailResults
