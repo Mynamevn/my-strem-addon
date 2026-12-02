@@ -36841,128 +36841,49 @@ if (!availableCandidates.length) {
     return [];
 }
 
-// =====================================================
-// ONFLIX — SHARED IDENTITY VALIDATION
-// =====================================================
+        // Khôi phục cách chọn ứng viên đã hoạt động trong baseline.
+        // Vẫn giữ availableCandidates để không thử lại URL đã thất bại.
+        const normalize = onflixNormalizeText;
+        const wanted = normalize(query);
 
-const onflixIdentity = {
-    title: query,
-    titles: [
-        query,
-        ...(Array.isArray(titleVariants)
-            ? titleVariants
-            : [])
-    ],
-    year: Number(movieYear) || 0,
-    identityYear: Number(movieYear) || 0
-};
+        const candidate =
+            availableCandidates.find(item =>
+                normalize(item.title) === wanted
+            ) ||
+            availableCandidates.find(item => {
+                const title = normalize(item.title);
 
-// Chỉ giữ ứng viên vượt qua kiểm tra tên và năm.
-// Không tự chọn candidatePool[0] khi chưa xác minh.
-let candidatePool = availableCandidates;
+                return title &&
+                    (
+                        title.includes(wanted) ||
+                        wanted.includes(title)
+                    );
+            }) ||
+            availableCandidates.find(item =>
+                movieYear &&
+                item.year &&
+                Number(item.year) === Number(movieYear)
+            ) ||
+            availableCandidates[0];
 
-const identityChecks = availableCandidates.map(item => ({
-    item,
-    validation: movinaValidateProviderCandidate(
-        item,
-        onflixIdentity
-    )
-}));
+        if (!candidate?.url) {
+            console.warn(TAG, "CANDIDATE URL MISSING");
+            return [];
+        }
 
-const identityMatchedCandidates =
-    identityChecks
-        .filter(entry => entry.validation.accepted)
-        .map(entry => entry.item);
+        if (
+            movieYear &&
+            candidate.year &&
+            Math.abs(
+                Number(candidate.year) - Number(movieYear)
+            ) > 1
+        ) {
+            console.warn(TAG, "YEAR MISMATCH:", {
+                wanted: movieYear,
+                found: candidate.year
+            });
+        }
 
-console.info(TAG, "IDENTITY VALIDATION:", {
-    inputCount: availableCandidates.length,
-    acceptedCount: identityMatchedCandidates.length,
-    rejected: identityChecks
-        .filter(entry => !entry.validation.accepted)
-        .slice(0, 15)
-        .map(entry => ({
-            title: entry.item?.title || "",
-            year: entry.item?.year || 0,
-            url: entry.item?.url || "",
-            reason: entry.validation.reason
-        }))
-});
-
-candidatePool = identityMatchedCandidates;
-
-// Tiếp tục lọc mùa trên những ứng viên đã xác minh danh tính.
-if (
-    streamType === "series" &&
-    Number(seasonNumber) > 0
-) {
-    const seasonChecks = candidatePool.map(item => ({
-        item,
-        status: movinaGetSeasonMatchStatus(
-            [
-                item?.title,
-                item?.url,
-                item?.slug
-            ],
-            seasonNumber
-        )
-    }));
-
-    const seasonMatches = seasonChecks
-        .filter(entry => entry.status === "match")
-        .map(entry => entry.item);
-
-    const hasExplicitSeason =
-        seasonChecks.some(
-            entry =>
-                entry.status === "match" ||
-                entry.status === "mismatch"
-        );
-
-    if (seasonMatches.length > 0) {
-        candidatePool = seasonMatches;
-
-    } else if (hasExplicitSeason) {
-        console.warn(
-            TAG,
-            "REJECT: NO CANDIDATE FOR REQUESTED SEASON",
-            {
-                requestedSeason: Number(seasonNumber),
-                candidates: seasonChecks.map(entry => ({
-                    title: entry.item?.title || "",
-                    status: entry.status,
-                    url: entry.item?.url || ""
-                }))
-            }
-        );
-
-        return [];
-    }
-}
-
-const candidate = candidatePool[0] || null;
-
-if (!candidate?.url) {
-    console.warn(TAG, "NO VERIFIED IDENTITY CANDIDATE:", {
-        query,
-        year: movieYear,
-        candidateCount: availableCandidates.length
-    });
-
-    return [];
-}
-
-if (!candidate?.url) {
-    console.warn(TAG, "CANDIDATE URL MISSING");
-    return [];
-}
-
-        console.info(TAG, "SELECTED MOVIE:", JSON.stringify({
-            query,
-            title: candidate.title,
-            year: candidate.year,
-            url: candidate.url,
-            streamType
-        }));
 
         // 2. Tải trang thông tin phim — chẩn đoán điểm dừng.
 console.info(TAG, "DETAIL REQUEST START:", JSON.stringify({
@@ -37022,70 +36943,28 @@ try {
             // Không tạo records: [] nếu onflixLoad đã trích xuất được.
             selected = episodes[0] || null;
 
-} else if (episodes.length) {
-    let targetEpisode = Math.max(
-        1,
-        Number(episodeNumber) || 1
-    );
 
-    if (Number(seasonNumber) > 1) {
-        if (
-            seasonContext?.verified === true &&
-            Number(seasonContext.globalEpisode) > 0
-        ) {
-            targetEpisode =
-                Number(seasonContext.globalEpisode);
-
-            console.info(
-                TAG,
-                "VERIFIED GLOBAL EPISODE:",
-                JSON.stringify({
-                    season: Number(seasonNumber),
-                    episode: Number(episodeNumber),
-                    globalEpisode: targetEpisode,
-                    previousSeasonCounts:
-                        seasonContext.previousSeasonCounts
-                })
-            );
-        } else {
-            console.warn(
-                TAG,
-                "GLOBAL EPISODE NOT VERIFIED — REFUSING WRONG EPISODE",
-                JSON.stringify({
-                    seasonNumber,
-                    episodeNumber
-                })
+        } else if (episodes.length) {
+            const targetEpisode = Math.max(
+                1,
+                Number(episodeNumber) || 1
             );
 
-            return [];
+            selected = episodes.find(
+                episode =>
+                    Number(episode.number) === targetEpisode
+            ) || episodes[targetEpisode - 1] || null;
+
+            if (!selected) {
+                console.warn(
+                    TAG,
+                    "EPISODE NOT FOUND:",
+                    targetEpisode
+                );
+                return [];
+            }
         }
-    }
 
-    selected = episodes.find(
-        episode =>
-            Number(episode.number) === targetEpisode
-    ) || null;
-
-    if (!selected) {
-        console.warn(
-            TAG,
-            "EPISODE NOT FOUND:",
-            targetEpisode
-        );
-        return [];
-    }
-
-    console.info(
-        TAG,
-        "VERIFIED EPISODE SELECTED:",
-        JSON.stringify({
-            requestedSeason: seasonNumber,
-            requestedEpisode: episodeNumber,
-            selectedEpisode: selected.number,
-            selectedName: selected.name
-        })
-    );
-}
 
         let linkInput;
 
