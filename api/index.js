@@ -36964,9 +36964,29 @@ if (identityMatchedCandidates.length > 0) {
             b.score - a.score || a.index - b.index
         );
 
+    
+    // Trường hợp Onflix tự ánh xạ tên tiếng Anh sang tên tiếng Việt:
+    // chỉ chấp nhận khi có đúng một truy vấn, một kết quả,
+    // lý do từ chối duy nhất là title_mismatch và năm trùng tuyệt đối.
+    const uniqueExactYearCandidate =
+        fallbackCandidates.length === 0 &&
+        onflixSearchTitles.length === 1 &&
+        availableCandidates.length === 1 &&
+        identityChecks.length === 1 &&
+        identityChecks[0].validation.reason === "title_mismatch" &&
+        Number(movieYear) > 0 &&
+        Number(availableCandidates[0].year) === Number(movieYear) &&
+        /^https?:\/\/(?:www\.)?onflix\.lat\/phim\//i.test(
+            String(availableCandidates[0].url || "")
+        )
+            ? availableCandidates[0]
+            : null;
+
     candidatePool = fallbackCandidates.length
         ? [fallbackCandidates[0].item]
-        : [];
+        : uniqueExactYearCandidate
+            ? [uniqueExactYearCandidate]
+            : [];
 
     console.warn(
         TAG,
@@ -36977,7 +36997,15 @@ if (identityMatchedCandidates.length > 0) {
             rejectedCount:
                 identityChecks.length -
                 identityMatchedCandidates.length,
-            fallbackCount: fallbackCandidates.length,
+            fallbackCount:
+                fallbackCandidates.length +
+                (uniqueExactYearCandidate ? 1 : 0),
+            fallbackMode:
+                uniqueExactYearCandidate
+                    ? "unique_exact_year_search_result"
+                    : fallbackCandidates.length
+                        ? "title_match"
+                        : "none",
             selected: candidatePool.map(item => ({
                 title: item.title,
                 year: item.year,
@@ -36985,6 +37013,7 @@ if (identityMatchedCandidates.length > 0) {
             }))
         })
     );
+
 }
 
 
