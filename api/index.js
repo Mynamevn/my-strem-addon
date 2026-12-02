@@ -44048,9 +44048,48 @@ let selectedDetailUsesGlobalEpisode = false;
             )
         );
 
+        
+        // Nếu đã có ứng viên khớp chính xác tên phim
+        // (bao gồm tên gốc sau khi chuẩn hóa Phần/Mùa),
+        // không tải Detail của các phim có titleScore = 0.
+        //
+        // Naruto Phần 1 = 1200
+        // Naruto Shippuden / Movie / Boruto = 0
+        //
+        // Nếu không có ứng viên khớp chính xác, vẫn giữ
+        // toàn bộ cơ chế xác minh cũ để không bỏ sót alias.
+
+        const exactTitleDetailCandidates =
+            rankedPhimhdcsCandidates.filter(
+                entry => entry.titleScore >= 1200
+            );
+
+        const candidatesForDetail =
+            exactTitleDetailCandidates.length > 0
+                ? exactTitleDetailCandidates
+                : rankedPhimhdcsCandidates;
+
+        console.log(
+            "[PHIMHDCS] DETAIL CANDIDATES FILTER:",
+            JSON.stringify({
+                totalCandidates:
+                    rankedPhimhdcsCandidates.length,
+                exactTitleCandidates:
+                    exactTitleDetailCandidates.length,
+                detailCandidates:
+                    candidatesForDetail.length,
+                selectedTitles:
+                    candidatesForDetail.map(entry => ({
+                        title: entry.candidate.title,
+                        titleScore: entry.titleScore,
+                        url: entry.candidate.url
+                    }))
+            })
+        );
+
         const candidateDetailResults =
             await Promise.allSettled(
-                rankedPhimhdcsCandidates.map(({ candidate }) =>
+                candidatesForDetail.map(({ candidate }) =>
                     withPhimhdcsDetailLimit(async () => {
 
                         const candidateStartedAt = Date.now();
