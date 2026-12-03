@@ -40700,32 +40700,35 @@ title:
         //
         // Đây chỉ là bước đưa ứng viên vào kiểm tra detail,
         // KHÔNG phải xác nhận ứng viên đúng phim.
-        // -----------------------------------------------------
-
+        // -----------------------------------------------------    
         
-        const pltLocalizedFallbackMatches =
-            (
-                supportStreamType === "series" ||
-                supportStreamType === "movie"
-            ) &&
-            pltTargetYear > 0 &&
-            pltDirectMatches.length === 0 &&
-            pltYearMatches.length === 0 &&
-            pltOriginalSeriesMatches.length === 0
-                ? ranked
-                    .filter(candidate => {
-                        if (
-                            !pltIsVietnameseVersion(candidate) ||
-                            pltIsSequelCandidate(candidate) ||
-                            Number(candidate?.score || 0) < 0
-                        ) {
-                            return false;
-                        }
+const pltLocalizedFallbackMatches =
+    (
+        supportStreamType === "series" ||
+        supportStreamType === "movie"
+    ) &&
+    pltTargetYear > 0 &&
+    pltDirectMatches.length === 0 &&
+    pltYearMatches.length === 0 &&
+    pltOriginalSeriesMatches.length === 0
+        ? ranked
+            .filter(candidate => {
+                if (
+                    !pltIsVietnameseVersion(candidate) ||
+                    pltIsSequelCandidate(candidate) ||
+                    Number(candidate?.score || 0) < 0
+                ) {
+                    return false;
+                }
 
-                        return true;
-                    })
-                    .slice(0, 6)
-                : [];
+                return true;
+            })
+            .map(candidate => ({
+                ...candidate,
+                isLocalizedFallback: true
+            }))
+            .slice(0, 6)
+        : [];
 
         const pltHasSafeLocalizedFallback =
             pltLocalizedFallbackMatches.length > 0;
@@ -41128,6 +41131,27 @@ title:
 
                     }
 
+                }
+
+                // Fallback chỉ được chấp nhận khi trang chi tiết
+                // xác nhận được danh tính qua ít nhất một tên đã biết.
+                // uniqueContextTitles bao gồm tên Universal Identity
+                // và các alias lấy từ PhimAPI.
+                if (
+                    selected.isLocalizedFallback &&
+                    contextBestSimilarity < 0.5
+                ) {
+                    console.log(
+                        "[PHIMLONGTIENG] REJECT FALLBACK: TITLE IDENTITY NOT CONFIRMED",
+                        {
+                            searchTitle: selected.title,
+                            detailTitle,
+                            contextBestSimilarity,
+                            knownTitles: uniqueContextTitles
+                        }
+                    );
+
+                    continue;
                 }
 
                 if (
