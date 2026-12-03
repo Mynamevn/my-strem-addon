@@ -39976,117 +39976,133 @@ title:
                 const searchHtml =
                     await searchRes.text();
 
-                
                 // ========================================================
                 // 13.1. SEARCH CANDIDATES
-                // Đọc tất cả link phim, không giới hạn trong thẻ <li>.
-                // Một số kết quả chính nằm trong card/div riêng.
                 // ========================================================
 
-                const $search = cheerio.load(searchHtml);
-                const parsedCandidates = new Map();
+                const liRegex =
+                    /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
 
-                $search("a[href]").each((_, element) => {
-                    const $a = $search(element);
+                let li;
 
-                    const href = String(
-                        $a.attr("href") || ""
-                    ).trim();
+                while (
+                    (li = liRegex.exec(searchHtml)) !== null
+                ) {
 
-                    if (!href) return;
+                    const block =
+                        li[1];
 
-                    const absoluteHref = absUrl(
-                        href,
-                        searchOrigin
-                    );
-
-                    if (!absoluteHref) return;
-
-                    let pathname = "";
-
-                    try {
-                        pathname = new URL(absoluteHref).pathname;
-                    } catch (_) {
-                        return;
-                    }
-
-                    if (!/\/phim\//i.test(pathname)) {
-                        return;
-                    }
-
-                    const rawTitle = String(
-                        $a.attr("title") ||
-                        $a.attr("aria-label") ||
-                        $a.text() ||
-                        ""
-                    )
-                        .replace(/\s+/g, " ")
-                        .trim();
-
-                    const cleanTitle = rawTitle
-                        .replace(/\b\d+\s*\/\s*\d+\b/g, " ")
-                        .replace(
-                            /\b(vietsub|lồng tiếng|thuyết minh|uslt|ffvn)\b/gi,
-                            " "
-                        )
-                        .replace(/\s+/g, " ")
-                        .trim();
-
-                    const titleOnlyStatus =
-                        !cleanTitle ||
-                        /^(?:tập\s*)?\d+$/i.test(cleanTitle);
-
-                    // Tìm trạng thái phiên bản trong phần tử cha
-                    // để nhận diện cả badge nằm ngoài thẻ <a>.
-                    let status = "";
-                    let $parent = $a;
-
-                    for (let depth = 0; depth < 5; depth++) {
-                        const parentText = String(
-                            $parent.text() || ""
+                    const aMatch =
+                        block.match(
+                            /<a\b[^>]*href=["']([^"']+)["'][^>]*title=["']([^"']+)["'][^>]*>/i
+                        ) ||
+                        block.match(
+                            /<a\b[^>]*title=["']([^"']+)["'][^>]*href=["']([^"']+)["'][^>]*>/i
                         );
 
-                        if (/lồng tiếng|thuyết minh|uslt|ffvn/i.test(parentText)) {
-                            status = "Lồng Tiếng";
-                        } else if (/vietsub|phụ đề/i.test(parentText)) {
-                            status = "Vietsub";
+                    if (!aMatch) {
+                        continue;
+                    }
+
+                    let href;
+                    let title;
+
+                    if (
+                        /href=["'][^"']+["'][^>]*title=/i.test(
+                            aMatch[0]
+                        )
+                    ) {
+
+                        href =
+                            aMatch[1];
+
+                        title =
+                            aMatch[2];
+
+                    } else {
+
+                        title =
+                            aMatch[1];
+
+                        href =
+                            aMatch[2];
+
+                    }
+
+                    const text =
+                        block
+                            .replace(
+                                /<[^>]+>/g,
+                                " "
+                            )
+                            .replace(
+                                /\s+/g,
+                                " "
+                            )
+                            .trim();
+
+                    let status = "";
+
+                    if (
+                        /lồng tiếng|thuyết minh|uslt|ffvn/i.test(
+                            text
+                        )
+                    ) {
+
+                        status =
+                            "Lồng Tiếng";
+
+                    } else if (
+                        /vietsub|phụ đề/i.test(
+                            text
+                        )
+                    ) {
+
+                        status =
+                            "Vietsub";
+
+                    }
+
+                    const absoluteHref =
+                        absUrl(
+                            href,
+                            searchOrigin
+                        );
+
+                    if (!absoluteHref) {
+                        continue;
+                    }
+
+                    try {
+
+                        if (
+                            !/\/phim\//i.test(
+                                new URL(absoluteHref).pathname
+                            )
+                        ) {
+                            continue;
                         }
 
-                        if (status) break;
+                    } catch (_) {
 
-                        $parent = $parent.parent();
+                        continue;
 
-                        if (!$parent.length) break;
                     }
 
-                    const previous =
-                        parsedCandidates.get(absoluteHref);
+                    candidates.push({
 
-                    if (titleOnlyStatus && !previous) {
-                        return;
-                    }
+                        title:
+                            String(title || "").trim(),
 
-                    const candidateTitle =
-                        titleOnlyStatus
-                            ? previous.title
-                            : (
-                                !previous ||
-                                cleanTitle.length > previous.title.length
-                                    ? cleanTitle
-                                    : previous.title
-                            );
+                        href:
+                            absoluteHref,
 
-                    parsedCandidates.set(absoluteHref, {
-                        title: candidateTitle,
-                        href: absoluteHref,
-                        status: status || previous?.status || ""
+                        status:
+                            status
+
                     });
-                });
 
-                candidates.push(
-                    ...parsedCandidates.values()
-                );
-
+                }
 
                 console.log(
                     "[PHIMLONGTIENG] SEARCH RESULT:",
