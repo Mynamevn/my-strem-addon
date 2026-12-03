@@ -37956,6 +37956,223 @@ registerMovinaProvider({
 //
 // ============================================================
 
+
+const PLT_PHIMAPI_IMDB_TITLE_CACHE = new Map();
+
+async function pltGetPhimApiImdbTitleVariants(
+    imdbId,
+    streamType = "series",
+    targetYear = 0
+) {
+    const id = String(imdbId || "")
+        .trim()
+        .toLowerCase();
+
+    if (!/^tt\d+$/i.test(id)) {
+        return [];
+    }
+
+    const cached = PLT_PHIMAPI_IMDB_TITLE_CACHE.get(id);
+
+    if (cached && cached.expiresAt > Date.now()) {
+        return await cached.promise;
+    }
+
+    const promise = (async () => {
+        try {
+            const response = await axios.get(
+                "https://phimapi.com/imdb/title/" +
+                    encodeURIComponent(id),
+                {
+                    timeout: 4500,
+                    headers: {
+                        "User-Agent": "Mozilla/5.0",
+                        "Accept": "application/json"
+                    }
+                }
+            );
+
+            const data = response.data || {};
+
+            const item =
+                data?.movie ||
+                data?.data?.movie ||
+                data?.data?.item ||
+                data?.item ||
+                null;
+
+            if (!item || typeof item !== "object") {
+                console.log(
+                    "[PHIMLONGTIENG] PHIMAPI IMDb LOOKUP EMPTY:",
+                    id
+                );
+
+                return [];
+            }
+
+            const candidateImdbId = String(
+                item?.imdb?.id ||
+                item?.imdb_id ||
+                item?.imdbId ||
+                ""
+            )
+                .trim()
+                .toLowerCase();
+
+            const candidateType = String(
+                item?.type ||
+                item?.tmdb?.type ||
+                ""
+            )
+                .trim()
+                .toLowerCase();
+
+            const candidateYear = Number(
+                item?.year ||
+                item?.release_year ||
+                0
+            ) || 0;
+
+            const exactImdbMatch =
+                candidateImdbId === id;
+
+            // Nếu API có IMDb ID thì phải khớp chính xác.
+            if (
+                candidateImdbId &&
+                !exactImdbMatch
+            ) {
+                console.warn(
+                    "[PHIMLONGTIENG] PHIMAPI IMDb LOOKUP REJECTED:",
+                    JSON.stringify({
+                        requestedImdbId: id,
+                        candidateImdbId,
+                        title: item?.name || ""
+                    })
+                );
+
+                return [];
+            }
+
+            const expectedSeries =
+                streamType === "series";
+
+            const seriesTypes = [
+                "series",
+                "tv",
+                "tvshow",
+                "tvshows"
+            ];
+
+            const movieTypes = [
+                "movie",
+                "single",
+                "phim-le"
+            ];
+
+            const typeMatches =
+                !candidateType ||
+                (
+                    expectedSeries
+                        ? !movieTypes.includes(candidateType)
+                        : !seriesTypes.includes(candidateType)
+                );
+
+            if (!typeMatches) {
+                console.warn(
+                    "[PHIMLONGTIENG] PHIMAPI TYPE MISMATCH:",
+                    JSON.stringify({
+                        imdbId: id,
+                        candidateType,
+                        streamType
+                    })
+                );
+
+                return [];
+            }
+
+            // Chỉ áp dụng year filter khi IMDb ID không được
+            // xác nhận trực tiếp từ dữ liệu trả về.
+            if (
+                !exactImdbMatch &&
+                targetYear &&
+                candidateYear &&
+                Math.abs(
+                    candidateYear - Number(targetYear)
+                ) > 1
+            ) {
+                console.warn(
+                    "[PHIMLONGTIENG] PHIMAPI YEAR MISMATCH:",
+                    JSON.stringify({
+                        imdbId: id,
+                        candidateYear,
+                        targetYear
+                    })
+                );
+
+                return [];
+            }
+
+            const titles = [
+                item?.name,
+                item?.origin_name,
+                item?.original_name,
+                item?.title
+            ]
+                .map(value =>
+                    String(value || "")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                )
+                .filter(Boolean)
+                .filter(
+                    (value, index, list) =>
+                        list.indexOf(value) === index
+                );
+
+            console.log(
+                "[PHIMLONGTIENG] PHIMAPI IMDb TITLE LOOKUP COMPLETE:",
+                JSON.stringify({
+                    imdbId: id,
+                    exactImdbMatch,
+                    candidateYear,
+                    candidateType,
+                    count: titles.length,
+                    titles
+                })
+            );
+
+            return titles;
+
+        } catch (error) {
+            console.error(
+                "[PHIMLONGTIENG] PHIMAPI IMDb TITLE LOOKUP ERROR:",
+                JSON.stringify({
+                    imdbId: id,
+                    status: error?.response?.status || 0,
+                    code: error?.code || "",
+                    message:
+                        error?.message ||
+                        String(error)
+                })
+            );
+
+            return [];
+        }
+    })();
+
+    PLT_PHIMAPI_IMDB_TITLE_CACHE.set(
+        id,
+        {
+            expiresAt:
+                Date.now() +
+                6 * 60 * 60 * 1000,
+            promise
+        }
+    );
+
+    return await promise;
+}
+
 async function scrapePhimLongTieng(
     movieName,
     episodeNumber = null,
@@ -51104,23 +51321,19 @@ const longtiengPromise = (async () => {
             pltIdentityYear > 0;
        
  
+        
         // ========================================================
-        // PHIMLONGTIENG — UNIVERSAL + METADATA + PHIMAPI CACHE
-        // Giữ nguyên cách ghép tên hiện tại, bổ sung tên từ
-        // cache PhimAPI đã được ghép với IMDb ID.
-        // Chỉ tác động đến PhimLongTieng.
+        // PHIMLONGTIENG — UNIVERSAL + METADATA + PHIMAPI IMDb
+        // Tra title variants độc lập theo IMDb ID.
+        // Chỉ tác động PhimLongTieng.
         // ========================================================
 
-        const pltPhimApiTitleVariants = [
-            phimhdcsCachedItem?.name,
-            phimhdcsCachedItem?.origin_name,
-            phimhdcsCachedItem?.original_name,
-            phimhdcsCachedItem?.title
-        ]
-            .map(value =>
-                String(value || "").replace(/\s+/g, " ").trim()
-            )
-            .filter(Boolean);
+        const pltPhimApiTitleVariants =
+            await pltGetPhimApiImdbTitleVariants(
+                pltIdentityImdbId,
+                streamType,
+                movieYear
+            );
 
         const pltSearchTitleContext =
             movinaBuildProviderSearchContext(
@@ -51150,7 +51363,7 @@ const longtiengPromise = (async () => {
                         resolvedMetadata?.also_known_as,
                         resolvedMetadata?.titles,
 
-                        // Tên từ PhimAPI cache đã ghép IMDb.
+                        // Tên lấy trực tiếp từ PhimAPI IMDb.
                         pltPhimApiTitleVariants
                     ],
 
@@ -51178,14 +51391,15 @@ const longtiengPromise = (async () => {
                 imdbId: pltIdentityImdbId || null,
                 universalTitles:
                     pltUniversalIdentity?.titles || [],
-                phimApiCacheHit:
-                    Boolean(phimhdcsCachedItem),
+                phimApiLookupCount:
+                    pltPhimApiTitleVariants.length,
                 phimApiTitles:
                     pltPhimApiTitleVariants,
                 finalSearchTitles:
                     pltIdentityTitles
             })
         );
+
 
         const supportContext = {
             originalName: movieName,
