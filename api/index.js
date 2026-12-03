@@ -23095,11 +23095,33 @@ LIMIT 40
             ...new Set([...basic, ...uniqueVariants])
         ].slice(0, 12);
 
-    } catch (error) {
+        } catch (error) {
+        const responseData = error?.response?.data;
+
+        let responseBody = "";
+
+        try {
+            responseBody =
+                typeof responseData === "string"
+                    ? responseData
+                    : JSON.stringify(responseData || {});
+        } catch (serializeError) {
+            responseBody = String(responseData || "");
+        }
+
         console.log("[KKPHIM] METADATA ALIAS LOOKUP ERROR:", {
             imdbId: id,
+            url: "https://query.wikidata.org/sparql",
             status: error?.response?.status || 0,
-            message: error?.message || String(error)
+            code: error?.code || "",
+            message: error?.message || String(error),
+            responseHeaders: {
+                contentType:
+                    error?.response?.headers?.["content-type"] || "",
+                retryAfter:
+                    error?.response?.headers?.["retry-after"] || ""
+            },
+            responseBody: responseBody.slice(0, 2000)
         });
 
         return basic;
@@ -37934,6 +37956,223 @@ registerMovinaProvider({
 //
 // ============================================================
 
+
+const PLT_PHIMAPI_IMDB_TITLE_CACHE = new Map();
+
+async function pltGetPhimApiImdbTitleVariants(
+    imdbId,
+    streamType = "series",
+    targetYear = 0
+) {
+    const id = String(imdbId || "")
+        .trim()
+        .toLowerCase();
+
+    if (!/^tt\d+$/i.test(id)) {
+        return [];
+    }
+
+    const cached = PLT_PHIMAPI_IMDB_TITLE_CACHE.get(id);
+
+    if (cached && cached.expiresAt > Date.now()) {
+        return await cached.promise;
+    }
+
+    const promise = (async () => {
+        try {
+            const response = await axios.get(
+                "https://phimapi.com/imdb/title/" +
+                    encodeURIComponent(id),
+                {
+                    timeout: 4500,
+                    headers: {
+                        "User-Agent": "Mozilla/5.0",
+                        "Accept": "application/json"
+                    }
+                }
+            );
+
+            const data = response.data || {};
+
+            const item =
+                data?.movie ||
+                data?.data?.movie ||
+                data?.data?.item ||
+                data?.item ||
+                null;
+
+            if (!item || typeof item !== "object") {
+                console.log(
+                    "[PHIMLONGTIENG] PHIMAPI IMDb LOOKUP EMPTY:",
+                    id
+                );
+
+                return [];
+            }
+
+            const candidateImdbId = String(
+                item?.imdb?.id ||
+                item?.imdb_id ||
+                item?.imdbId ||
+                ""
+            )
+                .trim()
+                .toLowerCase();
+
+            const candidateType = String(
+                item?.type ||
+                item?.tmdb?.type ||
+                ""
+            )
+                .trim()
+                .toLowerCase();
+
+            const candidateYear = Number(
+                item?.year ||
+                item?.release_year ||
+                0
+            ) || 0;
+
+            const exactImdbMatch =
+                candidateImdbId === id;
+
+            // Nếu API có IMDb ID thì phải khớp chính xác.
+            if (
+                candidateImdbId &&
+                !exactImdbMatch
+            ) {
+                console.warn(
+                    "[PHIMLONGTIENG] PHIMAPI IMDb LOOKUP REJECTED:",
+                    JSON.stringify({
+                        requestedImdbId: id,
+                        candidateImdbId,
+                        title: item?.name || ""
+                    })
+                );
+
+                return [];
+            }
+
+            const expectedSeries =
+                streamType === "series";
+
+            const seriesTypes = [
+                "series",
+                "tv",
+                "tvshow",
+                "tvshows"
+            ];
+
+            const movieTypes = [
+                "movie",
+                "single",
+                "phim-le"
+            ];
+
+            const typeMatches =
+                !candidateType ||
+                (
+                    expectedSeries
+                        ? !movieTypes.includes(candidateType)
+                        : !seriesTypes.includes(candidateType)
+                );
+
+            if (!typeMatches) {
+                console.warn(
+                    "[PHIMLONGTIENG] PHIMAPI TYPE MISMATCH:",
+                    JSON.stringify({
+                        imdbId: id,
+                        candidateType,
+                        streamType
+                    })
+                );
+
+                return [];
+            }
+
+            // Chỉ áp dụng year filter khi IMDb ID không được
+            // xác nhận trực tiếp từ dữ liệu trả về.
+            if (
+                !exactImdbMatch &&
+                targetYear &&
+                candidateYear &&
+                Math.abs(
+                    candidateYear - Number(targetYear)
+                ) > 1
+            ) {
+                console.warn(
+                    "[PHIMLONGTIENG] PHIMAPI YEAR MISMATCH:",
+                    JSON.stringify({
+                        imdbId: id,
+                        candidateYear,
+                        targetYear
+                    })
+                );
+
+                return [];
+            }
+
+            const titles = [
+                item?.name,
+                item?.origin_name,
+                item?.original_name,
+                item?.title
+            ]
+                .map(value =>
+                    String(value || "")
+                        .replace(/\s+/g, " ")
+                        .trim()
+                )
+                .filter(Boolean)
+                .filter(
+                    (value, index, list) =>
+                        list.indexOf(value) === index
+                );
+
+            console.log(
+                "[PHIMLONGTIENG] PHIMAPI IMDb TITLE LOOKUP COMPLETE:",
+                JSON.stringify({
+                    imdbId: id,
+                    exactImdbMatch,
+                    candidateYear,
+                    candidateType,
+                    count: titles.length,
+                    titles
+                })
+            );
+
+            return titles;
+
+        } catch (error) {
+            console.error(
+                "[PHIMLONGTIENG] PHIMAPI IMDb TITLE LOOKUP ERROR:",
+                JSON.stringify({
+                    imdbId: id,
+                    status: error?.response?.status || 0,
+                    code: error?.code || "",
+                    message:
+                        error?.message ||
+                        String(error)
+                })
+            );
+
+            return [];
+        }
+    })();
+
+    PLT_PHIMAPI_IMDB_TITLE_CACHE.set(
+        id,
+        {
+            expiresAt:
+                Date.now() +
+                6 * 60 * 60 * 1000,
+            promise
+        }
+    );
+
+    return await promise;
+}
+
 async function scrapePhimLongTieng(
     movieName,
     episodeNumber = null,
@@ -37970,12 +38209,19 @@ async function scrapePhimLongTieng(
             ? supportContext
             : {};
 
-    const supportOriginalName =
+        const supportOriginalName =
         String(
             context.originalName ||
             movieName ||
             ""
         ).trim();
+
+    const supportIdentityTitles =
+        Array.isArray(context.identityTitles)
+            ? context.identityTitles
+                .map(value => String(value || "").trim())
+                .filter(Boolean)
+            : [];
 
 const supportIdentityYear =
     Number(context.identityYear) || 0;
@@ -39364,8 +39610,10 @@ title:
             )
 
     };
-
+    
     const contextTitles = [
+
+        ...supportIdentityTitles,
 
         ...contextTitleSets.kkphim,
 
@@ -39634,185 +39882,247 @@ title:
     // 13. SEARCH
     // ============================================================
 
+    
     let directUrl =
         "https://phimlongtieng.link";
 
     try {
 
-        const searchUrl =
-            `${directUrl}/search/${slugify(movieName)}/`;
-
-        console.log(
-            "[PHIMLONGTIENG] Search URL:",
-            searchUrl
-        );
-
-        const searchRes =
-            await get(
-                searchUrl
-            );
-
-        console.log(
-            "[PHIMLONGTIENG] Search HTTP:",
-            searchRes.status
-        );
-
-        const finalSearchUrl =
-            searchRes.url ||
-            searchUrl;
-
-        try {
-
-            directUrl =
-                new URL(
-                    finalSearchUrl
-                ).origin;
-
-        } catch (_) {}
-
-        console.log(
-            "[PHIMLONGTIENG] directUrl:",
-            directUrl
-        );
-
-        const searchHtml =
-            await searchRes.text();
-
         // ========================================================
-        // 13.1. SEARCH CANDIDATES
+        // 13. SEARCH — UNIVERSAL IDENTITY TITLES
+        // Tìm bằng tên MOVINA và các tên Universal Identity.
         // ========================================================
+
+        const pltSearchTitles = Array.from(
+            new Map(
+                [
+                    movieName,
+                    supportOriginalName,
+                    ...supportIdentityTitles
+                ]
+                    .map(value => {
+                        const title = String(value || "").trim();
+                        const normalized = normalizeText(title);
+
+                        return [
+                            normalized,
+                            title
+                        ];
+                    })
+                    .filter(([normalized, title]) =>
+                        normalized && title
+                    )
+            ).values()
+        ).slice(0, 8);
 
         const candidates = [];
 
-        const liRegex =
-            /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+        console.log(
+            "[PHIMLONGTIENG] SEARCH TITLE VARIANTS:",
+            JSON.stringify({
+                total: pltSearchTitles.length,
+                titles: pltSearchTitles
+            })
+        );
 
-        let li;
-
-        while (
-            (li = liRegex.exec(searchHtml)) !== null
+        for (
+            const searchTitle
+            of pltSearchTitles
         ) {
 
-            const block =
-                li[1];
+            const searchUrl =
+                `${directUrl}/search/${slugify(searchTitle)}/`;
 
-            const aMatch =
-                block.match(
-                    /<a\b[^>]*href=["']([^"']+)["'][^>]*title=["']([^"']+)["'][^>]*>/i
-                ) ||
-                block.match(
-                    /<a\b[^>]*title=["']([^"']+)["'][^>]*href=["']([^"']+)["'][^>]*>/i
-                );
-
-            if (!aMatch) {
-                continue;
-            }
-
-            let href;
-            let title;
-
-            if (
-                /href=["'][^"']+["'][^>]*title=/i.test(
-                    aMatch[0]
-                )
-            ) {
-
-                href =
-                    aMatch[1];
-
-                title =
-                    aMatch[2];
-
-            } else {
-
-                title =
-                    aMatch[1];
-
-                href =
-                    aMatch[2];
-
-            }
-
-            const text =
-                block
-                    .replace(
-                        /<[^>]+>/g,
-                        " "
-                    )
-                    .replace(
-                        /\s+/g,
-                        " "
-                    )
-                    .trim();
-
-            let status = "";
-
-            if (
-                /lồng tiếng|thuyết minh|uslt|ffvn/i.test(
-                    text
-                )
-            ) {
-
-                status =
-                    "Lồng Tiếng";
-
-            } else if (
-                /vietsub|phụ đề/i.test(
-                    text
-                )
-            ) {
-
-                status =
-                    "Vietsub";
-
-            }
-
-            const absoluteHref =
-                absUrl(
-                    href,
-                    directUrl
-                );
-
-            if (!absoluteHref) {
-                continue;
-            }
+            console.log(
+                "[PHIMLONGTIENG] Search URL:",
+                searchUrl
+            );
 
             try {
 
-                if (
-                    !/\/phim\//i.test(
-                        new URL(
-                            absoluteHref
-                        ).pathname
+                const searchRes =
+                    await get(searchUrl);
+
+                console.log(
+                    "[PHIMLONGTIENG] Search HTTP:",
+                    {
+                        title: searchTitle,
+                        status: searchRes.status
+                    }
+                );
+
+                const finalSearchUrl =
+                    searchRes.url ||
+                    searchUrl;
+
+                let searchOrigin =
+                    directUrl;
+
+                try {
+
+                    searchOrigin =
+                        new URL(finalSearchUrl).origin;
+
+                    directUrl =
+                        searchOrigin;
+
+                } catch (_) {}
+
+                console.log(
+                    "[PHIMLONGTIENG] Search domain:",
+                    searchOrigin
+                );
+
+                const searchHtml =
+                    await searchRes.text();
+
+                
+                // ========================================================
+                // 13.1. SEARCH CANDIDATES
+                // Đọc tất cả link phim, không giới hạn trong thẻ <li>.
+                // Một số kết quả chính nằm trong card/div riêng.
+                // ========================================================
+
+                const $search = cheerio.load(searchHtml);
+                const parsedCandidates = new Map();
+
+                $search("a[href]").each((_, element) => {
+                    const $a = $search(element);
+
+                    const href = String(
+                        $a.attr("href") || ""
+                    ).trim();
+
+                    if (!href) return;
+
+                    const absoluteHref = absUrl(
+                        href,
+                        searchOrigin
+                    );
+
+                    if (!absoluteHref) return;
+
+                    let pathname = "";
+
+                    try {
+                        pathname = new URL(absoluteHref).pathname;
+                    } catch (_) {
+                        return;
+                    }
+
+                    if (!/\/phim\//i.test(pathname)) {
+                        return;
+                    }
+
+                    const rawTitle = String(
+                        $a.attr("title") ||
+                        $a.attr("aria-label") ||
+                        $a.text() ||
+                        ""
                     )
-                ) {
+                        .replace(/\s+/g, " ")
+                        .trim();
 
-                    continue;
+                    const cleanTitle = rawTitle
+                        .replace(/\b\d+\s*\/\s*\d+\b/g, " ")
+                        .replace(
+                            /\b(vietsub|lồng tiếng|thuyết minh|uslt|ffvn)\b/gi,
+                            " "
+                        )
+                        .replace(/\s+/g, " ")
+                        .trim();
 
-                }
+                    const titleOnlyStatus =
+                        !cleanTitle ||
+                        /^(?:tập\s*)?\d+$/i.test(cleanTitle);
 
-            } catch (_) {
+                    // Tìm trạng thái phiên bản trong phần tử cha
+                    // để nhận diện cả badge nằm ngoài thẻ <a>.
+                    let status = "";
+                    let $parent = $a;
 
+                    for (let depth = 0; depth < 5; depth++) {
+                        const parentText = String(
+                            $parent.text() || ""
+                        );
+
+                        if (/lồng tiếng|thuyết minh|uslt|ffvn/i.test(parentText)) {
+                            status = "Lồng Tiếng";
+                        } else if (/vietsub|phụ đề/i.test(parentText)) {
+                            status = "Vietsub";
+                        }
+
+                        if (status) break;
+
+                        $parent = $parent.parent();
+
+                        if (!$parent.length) break;
+                    }
+
+                    const previous =
+                        parsedCandidates.get(absoluteHref);
+
+                    if (titleOnlyStatus && !previous) {
+                        return;
+                    }
+
+                    const candidateTitle =
+                        titleOnlyStatus
+                            ? previous.title
+                            : (
+                                !previous ||
+                                cleanTitle.length > previous.title.length
+                                    ? cleanTitle
+                                    : previous.title
+                            );
+
+                    parsedCandidates.set(absoluteHref, {
+                        title: candidateTitle,
+                        href: absoluteHref,
+                        status: status || previous?.status || ""
+                    });
+                });
+
+                candidates.push(
+                    ...parsedCandidates.values()
+                );
+
+
+                console.log(
+                    "[PHIMLONGTIENG] SEARCH RESULT:",
+                    {
+                        title: searchTitle,
+                        candidates: candidates.length
+                    }
+                );
+
+            } catch (searchError) {
+
+                console.error(
+                    "[PHIMLONGTIENG] SEARCH TITLE ERROR:",
+                    {
+                        title: searchTitle,
+                        error:
+                            searchError?.message ||
+                            String(searchError)
+                    }
+                );
+
+                // Một alias lỗi không làm dừng
+                // các lượt tìm kiếm còn lại.
                 continue;
 
             }
 
-            candidates.push({
-
-                title:
-                    String(
-                        title || ""
-                    ).trim(),
-
-                href:
-                    absoluteHref,
-
-                status:
-                    status
-
-            });
-
         }
+
+        console.log(
+            "[PHIMLONGTIENG] ALL SEARCHES COMPLETE:",
+            {
+                searchCount: pltSearchTitles.length,
+                candidateCount: candidates.length
+            }
+        );
 
         // ========================================================
         // 13.2. UNIQUE
@@ -39847,30 +40157,38 @@ title:
 
         }
 
+        
         // ========================================================
-        // 13.3. TARGET WORDS
+        // 13.3. TARGET WORDS — ALL IDENTITY TITLES
         // ========================================================
 
-        const target =
-            normalizeText(
-                movieName
+        const targetVariants =
+            Array.from(
+                new Set(
+                    [
+                        movieName,
+                        supportOriginalName,
+                        ...supportIdentityTitles
+                    ]
+                        .map(value =>
+                            normalizeText(value)
+                        )
+                        .filter(Boolean)
+                )
             );
 
-        const targetWords =
-            target
-                .split(" ")
-                .filter(
-                    word =>
-                        word.length >= 2
-                );
+        const targetWordSets =
+            targetVariants.map(title =>
+                title
+                    .split(" ")
+                    .filter(word => word.length >= 2)
+            );
 
         // ========================================================
         // 13.4. INITIAL RANK
         //
-        // Đây chỉ là ranking để quyết định candidate nào
-        // được kiểm tra trước.
-        //
-        // KHÔNG phải kết quả cuối.
+        // Lấy điểm khớp tốt nhất trong tất cả tên phim.
+        // Không cộng dồn điểm của nhiều alias khác nhau.
         // ========================================================
 
         const ranked =
@@ -39879,96 +40197,106 @@ title:
                     item => {
 
                         const titleNorm =
-                            normalizeText(
-                                item.title
-                            );
+                            normalizeText(item.title);
 
                         const hrefNorm =
-                            normalizeText(
-                                item.href
-                            );
+                            normalizeText(item.href);
 
-                        let score = 0;
-
-                        if (
-                            titleNorm ===
-                            target
-                        ) {
-
-                            score +=
-                                5000;
-
-                        }
-
-                        if (
-                            target.length >= 4 &&
-                            titleNorm.includes(
-                                target
-                            )
-                        ) {
-
-                            score +=
-                                2500;
-
-                        }
-
-                        if (
-                            titleNorm.length >= 4 &&
-                            target.includes(
-                                titleNorm
-                            )
-                        ) {
-
-                            score +=
-                                1800;
-
-                        }
-
-                        let overlap =
-                            0;
+                        let bestTitleScore = 0;
+                        let bestOverlapScore = 0;
+                        let bestHrefScore = 0;
 
                         for (
-                            const word
-                            of targetWords
+                            let i = 0;
+                            i < targetVariants.length;
+                            i++
                         ) {
 
+                            const target =
+                                targetVariants[i];
+
+                            const targetWords =
+                                targetWordSets[i];
+
+                            let titleScore = 0;
+
                             if (
-                                titleNorm.includes(
-                                    word
-                                )
+                                titleNorm === target
                             ) {
 
-                                overlap++;
+                                titleScore = 5000;
+
+                            } else if (
+                                target.length >= 4 &&
+                                titleNorm.includes(target)
+                            ) {
+
+                                titleScore = 2500;
+
+                            } else if (
+                                titleNorm.length >= 4 &&
+                                target.includes(titleNorm)
+                            ) {
+
+                                titleScore = 1800;
 
                             }
 
-                        }
+                            bestTitleScore =
+                                Math.max(
+                                    bestTitleScore,
+                                    titleScore
+                                );
 
-                        score +=
-                            overlap * 100;
+                            let overlap = 0;
+                            let hrefOverlap = 0;
 
-                        for (
-                            const word
-                            of targetWords
-                        ) {
-
-                            if (
-                                word.length >= 3 &&
-                                hrefNorm.includes(
-                                    word
-                                )
+                            for (
+                                const word
+                                of targetWords
                             ) {
 
-                                score +=
-                                    50;
+                                if (
+                                    titleNorm.includes(word)
+                                ) {
+
+                                    overlap++;
+
+                                }
+
+                                if (
+                                    word.length >= 3 &&
+                                    hrefNorm.includes(word)
+                                ) {
+
+                                    hrefOverlap++;
+
+                                }
 
                             }
 
+                            bestOverlapScore =
+                                Math.max(
+                                    bestOverlapScore,
+                                    overlap * 100
+                                );
+
+                            bestHrefScore =
+                                Math.max(
+                                    bestHrefScore,
+                                    hrefOverlap * 50
+                                );
+
                         }
+
+                        let score =
+                            bestTitleScore +
+                            bestOverlapScore +
+                            bestHrefScore;
 
                         // Không cộng điểm theo phiên bản ngôn ngữ.
-// Vietsub, Lồng Tiếng và Thuyết Minh được xếp hạng
-// dựa trên mức độ khớp phim, không dựa vào loại tiếng Việt.
+                        // Vietsub, Lồng Tiếng và Thuyết Minh được xếp hạng
+                        // dựa trên mức độ khớp phim.
 
                         const candidateSeason =
                             movinaDetectSeasonNumber([
@@ -39981,12 +40309,16 @@ title:
                             candidateSeason ===
                                 Number(supportSeasonNumber)
                         ) {
+
                             score += 3500;
+
                         } else if (
                             supportSeasonNumber > 0 &&
                             candidateSeason > 0
                         ) {
+
                             score -= 2500;
+
                         }
 
                         return {
@@ -40056,24 +40388,48 @@ title:
                 .trim()
                 .replace(/\s+/g, " ");
 
-        const pltTargetTitleNormalized =
-            pltNormalizeCandidateText(movieName);
+        
+        const pltTargetTitleVariants =
+            Array.from(
+                new Set(
+                    [
+                        movieName,
+                        supportOriginalName,
+                        ...supportIdentityTitles
+                    ]
+                        .map(value =>
+                            pltNormalizeCandidateText(value)
+                        )
+                        .filter(Boolean)
+                )
+            );
+
+        const pltTargetTitleWordSets =
+            pltTargetTitleVariants.map(title =>
+                [
+                    ...new Set(
+                        title
+                            .split(" ")
+                            .filter(word =>
+                                word.length >= 2 &&
+                                ![
+                                    "the", "a", "an", "to", "of",
+                                    "and", "in", "on", "part", "season"
+                                ].includes(word)
+                            )
+                    )
+                ]
+            );
 
         const pltTargetTitleWords = [
             ...new Set(
-                pltTargetTitleNormalized
-                    .split(" ")
-                    .filter(word =>
-                        word.length >= 2 &&
-                        ![
-                            "the", "a", "an", "to", "of",
-                            "and", "in", "on", "part", "season"
-                        ].includes(word)
-                    )
+                pltTargetTitleWordSets.flat()
             )
         ];
 
-        const pltTargetYear = Number(targetYear) || 0;
+        const pltTargetYear =
+            Number(supportTargetYear || targetYear) || 0;
+
         const pltTargetShortYear = pltTargetYear
             ? String(pltTargetYear).slice(-2)
             : "";
@@ -40087,7 +40443,9 @@ title:
             if (!pltTargetYear) return false;
 
             const text = pltCandidateText(candidate);
-            const fullYears = text.match(/\b(?:19|20)\d{2}\b/g) || [];
+
+            const fullYears =
+                text.match(/\b(?:19|20)\d{2}\b/g) || [];
 
             if (
                 fullYears.some(year =>
@@ -40107,41 +40465,89 @@ title:
         };
 
         const pltHasDirectTitleMatch = (candidate) => {
+
             const candidateTitle =
                 pltNormalizeCandidateText(candidate?.title);
 
             if (
-                !pltTargetTitleNormalized ||
-                !candidateTitle
+                !candidateTitle ||
+                !pltTargetTitleVariants.length
             ) {
                 return false;
             }
 
-            if (
-                candidateTitle === pltTargetTitleNormalized ||
-                candidateTitle.includes(pltTargetTitleNormalized) ||
-                pltTargetTitleNormalized.includes(candidateTitle)
+            const candidateWords =
+                new Set(
+                    candidateTitle
+                        .split(" ")
+                        .filter(Boolean)
+                );
+
+            for (
+                let i = 0;
+                i < pltTargetTitleVariants.length;
+                i++
             ) {
-                return true;
+
+                const targetTitle =
+                    pltTargetTitleVariants[i];
+
+                const targetWords =
+                    pltTargetTitleWordSets[i];
+
+                if (
+                    candidateTitle === targetTitle ||
+                    candidateTitle.includes(targetTitle) ||
+                    targetTitle.includes(candidateTitle)
+                ) {
+                    return true;
+                }
+
+                const matchedCount =
+                    targetWords.filter(word =>
+                        candidateWords.has(word)
+                    ).length;
+
+                const overlap =
+                    targetWords.length
+                        ? matchedCount / targetWords.length
+                        : 0;
+
+                const threshold =
+                    targetWords.length <= 2 ? 1 :
+                    targetWords.length <= 4 ? 0.67 :
+                    0.60;
+
+                if (overlap >= threshold) {
+                    return true;
+                }
+
             }
 
-            const candidateWords = new Set(
-                candidateTitle.split(" ").filter(Boolean)
-            );
+            return false;
+        };
 
-            const matchedCount = pltTargetTitleWords.filter(
-                word => candidateWords.has(word)
-            ).length;
+        const pltHasDistinctiveTitleWordMatch = (candidate) => {
 
-            const overlap = pltTargetTitleWords.length
-                ? matchedCount / pltTargetTitleWords.length
-                : 0;
+            const candidateWords =
+                new Set(
+                    pltNormalizeCandidateText(candidate?.title)
+                        .split(" ")
+                        .filter(word => word.length >= 5)
+                );
 
-            return overlap >= (
-                pltTargetTitleWords.length <= 2 ? 1 :
-                pltTargetTitleWords.length <= 4 ? 0.67 :
-                0.60
-            );
+            return pltTargetTitleWordSets.some(targetWords => {
+
+                const sharedDistinctiveWords =
+                    targetWords.filter(word =>
+                        word.length >= 5 &&
+                        candidateWords.has(word)
+                    );
+
+                return sharedDistinctiveWords.length >= 1;
+
+            });
+
         };
 
         const pltIsOriginalSeriesCandidate = (candidate) => {
@@ -40228,21 +40634,11 @@ title:
                         return false;
                     }
 
-                    const candidateWords = new Set(
-                        pltNormalizeCandidateText(
-                            candidate?.title
-                        )
-                            .split(" ")
-                            .filter(word => word.length >= 5)
+                    
+                    return pltHasDistinctiveTitleWordMatch(
+                        candidate
                     );
 
-                    const sharedDistinctiveWords =
-                        pltTargetTitleWords.filter(word =>
-                            word.length >= 5 &&
-                            candidateWords.has(word)
-                        );
-
-                    return sharedDistinctiveWords.length >= 1;
                 })
                 : [];
 
@@ -40288,32 +40684,35 @@ title:
         //
         // Đây chỉ là bước đưa ứng viên vào kiểm tra detail,
         // KHÔNG phải xác nhận ứng viên đúng phim.
-        // -----------------------------------------------------
-
+        // -----------------------------------------------------    
         
-        const pltLocalizedFallbackMatches =
-            (
-                supportStreamType === "series" ||
-                supportStreamType === "movie"
-            ) &&
-            pltTargetYear > 0 &&
-            pltDirectMatches.length === 0 &&
-            pltYearMatches.length === 0 &&
-            pltOriginalSeriesMatches.length === 0
-                ? ranked
-                    .filter(candidate => {
-                        if (
-                            !pltIsVietnameseVersion(candidate) ||
-                            pltIsSequelCandidate(candidate) ||
-                            Number(candidate?.score || 0) < 0
-                        ) {
-                            return false;
-                        }
+const pltLocalizedFallbackMatches =
+    (
+        supportStreamType === "series" ||
+        supportStreamType === "movie"
+    ) &&
+    pltTargetYear > 0 &&
+    pltDirectMatches.length === 0 &&
+    pltYearMatches.length === 0 &&
+    pltOriginalSeriesMatches.length === 0
+        ? ranked
+            .filter(candidate => {
+                if (
+                    !pltIsVietnameseVersion(candidate) ||
+                    pltIsSequelCandidate(candidate) ||
+                    Number(candidate?.score || 0) < 0
+                ) {
+                    return false;
+                }
 
-                        return true;
-                    })
-                    .slice(0, 6)
-                : [];
+                return true;
+            })
+            .map(candidate => ({
+                ...candidate,
+                isLocalizedFallback: true
+            }))
+            .slice(0, 6)
+        : [];
 
         const pltHasSafeLocalizedFallback =
             pltLocalizedFallbackMatches.length > 0;
@@ -40716,6 +41115,27 @@ title:
 
                     }
 
+                }
+
+                // Fallback chỉ được chấp nhận khi trang chi tiết
+                // xác nhận được danh tính qua ít nhất một tên đã biết.
+                // uniqueContextTitles bao gồm tên Universal Identity
+                // và các alias lấy từ PhimAPI.
+                if (
+                    selected.isLocalizedFallback &&
+                    contextBestSimilarity < 0.5
+                ) {
+                    console.log(
+                        "[PHIMLONGTIENG] REJECT FALLBACK: TITLE IDENTITY NOT CONFIRMED",
+                        {
+                            searchTitle: selected.title,
+                            detailTitle,
+                            contextBestSimilarity,
+                            knownTitles: uniqueContextTitles
+                        }
+                    );
+
+                    continue;
                 }
 
                 if (
@@ -50885,83 +51305,166 @@ return await scrapePhimHDCS(
 
   ]);
 
-  // PhimLongTieng bắt đầu sớm, chỉ chờ KKPhim để lấy
-  // bằng chứng hỗ trợ. Không chờ NguonC/VSMov/PhimHDCS.
-  const longtiengPromise = (async () => {
-      try {
-         
-const kkphimSupport = await kkphimPromise;
+  // =====================================================
+// PHIMLONGTIENG — START IMMEDIATELY
+// Chỉ chờ Universal Identity trước khi tìm kiếm.
+// Không chờ KKPhim hoặc provider khác.
+// =====================================================
 
-// Dùng Universal Identity đã được MOVINA xác định.
-// Không tự lấy năm khác nếu không có IMDb ID hợp lệ.
-const pltUniversalIdentity =
-    await nguoncUniversalTitleIdentityPromise;
+const longtiengPromise = (async () => {
+    try {
+        const pltUniversalIdentity =
+            await nguoncUniversalTitleIdentityPromise;
 
-const pltIdentityImdbId =
-    String(pltUniversalIdentity?.imdbId || "")
-        .trim()
-        .toLowerCase();
+        const pltIdentityImdbId =
+            String(pltUniversalIdentity?.imdbId || "")
+                .trim()
+                .toLowerCase();
 
-const pltIdentityYear =
-    Number(pltUniversalIdentity?.identityYear) || 0;
+        const pltIdentityYear =
+            Number(pltUniversalIdentity?.identityYear) || 0;
 
-const pltUseVerifiedIdentity =
-    /^tt\d+$/i.test(pltIdentityImdbId) &&
-    pltIdentityYear > 0;
+        const pltUseVerifiedIdentity =
+            /^tt\d+$/i.test(pltIdentityImdbId) &&
+            pltIdentityYear > 0;
+       
+ 
+        
+        // ========================================================
+        // PHIMLONGTIENG — UNIVERSAL + METADATA + PHIMAPI IMDb
+        // Tra title variants độc lập theo IMDb ID.
+        // Chỉ tác động PhimLongTieng.
+        // ========================================================
 
-const supportContext = {
-    originalName: movieName,
+        const pltPhimApiTitleVariants =
+            await pltGetPhimApiImdbTitleVariants(
+                pltIdentityImdbId,
+                streamType,
+                movieYear
+            );
 
-    targetYear: movieYear,
+        const pltSearchTitleContext =
+            movinaBuildProviderSearchContext(
+                {
+                    title: movieName,
+                    titles: pltUniversalIdentity?.titles || []
+                },
+                {
+                    title: movieName,
 
-    identityYear: pltUseVerifiedIdentity
-        ? pltIdentityYear
-        : 0,
+                    titleVariants: [
+                        // Metadata hiện tại.
+                        resolvedMetadata?.name,
+                        resolvedMetadata?.origin_name,
+                        resolvedMetadata?.original_name,
+                        resolvedMetadata?.originalName,
+                        resolvedMetadata?.title,
+                        resolvedMetadata?.english_name,
+                        resolvedMetadata?.englishName,
+                        resolvedMetadata?.title_en,
+                        resolvedMetadata?.en_name,
+                        resolvedMetadata?.aliases,
+                        resolvedMetadata?.aka,
+                        resolvedMetadata?.alternative_names,
+                        resolvedMetadata?.alternative_titles,
+                        resolvedMetadata?.other_names,
+                        resolvedMetadata?.also_known_as,
+                        resolvedMetadata?.titles,
 
-    imdbId: pltUseVerifiedIdentity
-        ? pltIdentityImdbId
-        : "",
+                        // Tên lấy trực tiếp từ PhimAPI IMDb.
+                        pltPhimApiTitleVariants
+                    ],
 
-    seasonNumber,
-    episodeNumber,
-    streamType,
+                    year: movieYear,
 
-    kkphim: Array.isArray(kkphimSupport)
-        ? kkphimSupport
-        : [],
+                    identityYear: pltUseVerifiedIdentity
+                        ? pltIdentityYear
+                        : movieYear,
 
-    nguonc: [],
-    vsmov: [],
-    phimhdcs: []
-};
+                    imdbId: pltIdentityImdbId,
 
-console.log(
-    "[PHIMLONGTIENG] IDENTITY YEAR CONTEXT:",
-    {
-        requestedYear: movieYear,
-        identityYear: pltIdentityYear,
-        imdbId: pltIdentityImdbId,
-        usingVerifiedIdentity: pltUseVerifiedIdentity
+                    type: streamType,
+
+                    seasonNumber,
+                    episodeNumber
+                }
+            );
+
+        const pltIdentityTitles =
+            pltSearchTitleContext.searchTitles;
+
+        console.log(
+            "[PHIMLONGTIENG] TITLE SOURCES:",
+            JSON.stringify({
+                imdbId: pltIdentityImdbId || null,
+                universalTitles:
+                    pltUniversalIdentity?.titles || [],
+                phimApiLookupCount:
+                    pltPhimApiTitleVariants.length,
+                phimApiTitles:
+                    pltPhimApiTitleVariants,
+                finalSearchTitles:
+                    pltIdentityTitles
+            })
+        );
+
+
+        const supportContext = {
+            originalName: movieName,
+
+            targetYear: movieYear,
+
+            identityYear: pltUseVerifiedIdentity
+                ? pltIdentityYear
+                : 0,
+
+            imdbId: pltUseVerifiedIdentity
+                ? pltIdentityImdbId
+                : "",
+
+            identityTitles: pltIdentityTitles,
+
+            seasonNumber,
+            episodeNumber,
+            streamType,
+
+            // Không chờ KKPhim để bắt đầu tìm kiếm.
+            // PhimLongTieng vẫn tự xác minh candidate.
+            kkphim: [],
+            nguonc: [],
+            vsmov: [],
+            phimhdcs: []
+        };
+
+        console.log(
+            "[PHIMLONGTIENG] UNIVERSAL IDENTITY READY:",
+            JSON.stringify({
+                title: movieName,
+                imdbId: pltIdentityImdbId || null,
+                identityYear: pltIdentityYear || null,
+                titleCount: pltIdentityTitles.length,
+                titles: pltIdentityTitles
+            })
+        );
+
+        const streams = await scrapePhimLongTieng(
+            movieName,
+            episodeNumber,
+            movieYear,
+            supportContext
+        );
+
+        return Array.isArray(streams) ? streams : [];
+
+    } catch (e) {
+        console.error(
+            "[PHIM LONG TIENG ERROR]:",
+            e?.stack || e?.message || e
+        );
+
+        return [];
     }
-);
-
-
-          const streams = await scrapePhimLongTieng(
-              movieName,
-              episodeNumber,
-              movieYear,
-              supportContext
-          );
-
-          return Array.isArray(streams) ? streams : [];
-      } catch (e) {
-          console.error(
-              "[PHIM LONG TIENG ERROR]:",
-              e?.stack || e?.message || e
-          );
-          return [];
-      }
-  })();
+})();
 
   // Thu gom toàn bộ kết quả; không trả sớm khi mới có một nguồn.
   let providerResults = [];
