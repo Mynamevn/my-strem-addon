@@ -51102,12 +51102,25 @@ const longtiengPromise = (async () => {
         const pltUseVerifiedIdentity =
             /^tt\d+$/i.test(pltIdentityImdbId) &&
             pltIdentityYear > 0;
+       
+ 
+        // ========================================================
+        // PHIMLONGTIENG — UNIVERSAL + METADATA + PHIMAPI CACHE
+        // Giữ nguyên cách ghép tên hiện tại, bổ sung tên từ
+        // cache PhimAPI đã được ghép với IMDb ID.
+        // Chỉ tác động đến PhimLongTieng.
+        // ========================================================
 
-        
-        // ========================================================
-        // PHIMLONGTIENG — UNIVERSAL + METADATA TITLE VARIANTS
-        // Dùng cùng cơ chế tập hợp tên tìm kiếm của Onflix.
-        // ========================================================
+        const pltPhimApiTitleVariants = [
+            phimhdcsCachedItem?.name,
+            phimhdcsCachedItem?.origin_name,
+            phimhdcsCachedItem?.original_name,
+            phimhdcsCachedItem?.title
+        ]
+            .map(value =>
+                String(value || "").replace(/\s+/g, " ").trim()
+            )
+            .filter(Boolean);
 
         const pltSearchTitleContext =
             movinaBuildProviderSearchContext(
@@ -51119,6 +51132,7 @@ const longtiengPromise = (async () => {
                     title: movieName,
 
                     titleVariants: [
+                        // Metadata hiện tại.
                         resolvedMetadata?.name,
                         resolvedMetadata?.origin_name,
                         resolvedMetadata?.original_name,
@@ -51134,7 +51148,10 @@ const longtiengPromise = (async () => {
                         resolvedMetadata?.alternative_titles,
                         resolvedMetadata?.other_names,
                         resolvedMetadata?.also_known_as,
-                        resolvedMetadata?.titles
+                        resolvedMetadata?.titles,
+
+                        // Tên từ PhimAPI cache đã ghép IMDb.
+                        pltPhimApiTitleVariants
                     ],
 
                     year: movieYear,
@@ -51155,6 +51172,20 @@ const longtiengPromise = (async () => {
         const pltIdentityTitles =
             pltSearchTitleContext.searchTitles;
 
+        console.log(
+            "[PHIMLONGTIENG] TITLE SOURCES:",
+            JSON.stringify({
+                imdbId: pltIdentityImdbId || null,
+                universalTitles:
+                    pltUniversalIdentity?.titles || [],
+                phimApiCacheHit:
+                    Boolean(phimhdcsCachedItem),
+                phimApiTitles:
+                    pltPhimApiTitleVariants,
+                finalSearchTitles:
+                    pltIdentityTitles
+            })
+        );
 
         const supportContext = {
             originalName: movieName,
