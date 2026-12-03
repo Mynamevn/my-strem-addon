@@ -37956,223 +37956,6 @@ registerMovinaProvider({
 //
 // ============================================================
 
-
-const PLT_PHIMAPI_IMDB_TITLE_CACHE = new Map();
-
-async function pltGetPhimApiImdbTitleVariants(
-    imdbId,
-    streamType = "series",
-    targetYear = 0
-) {
-    const id = String(imdbId || "")
-        .trim()
-        .toLowerCase();
-
-    if (!/^tt\d+$/i.test(id)) {
-        return [];
-    }
-
-    const cached = PLT_PHIMAPI_IMDB_TITLE_CACHE.get(id);
-
-    if (cached && cached.expiresAt > Date.now()) {
-        return await cached.promise;
-    }
-
-    const promise = (async () => {
-        try {
-            const response = await axios.get(
-                "https://phimapi.com/imdb/title/" +
-                    encodeURIComponent(id),
-                {
-                    timeout: 4500,
-                    headers: {
-                        "User-Agent": "Mozilla/5.0",
-                        "Accept": "application/json"
-                    }
-                }
-            );
-
-            const data = response.data || {};
-
-            const item =
-                data?.movie ||
-                data?.data?.movie ||
-                data?.data?.item ||
-                data?.item ||
-                null;
-
-            if (!item || typeof item !== "object") {
-                console.log(
-                    "[PHIMLONGTIENG] PHIMAPI IMDb LOOKUP EMPTY:",
-                    id
-                );
-
-                return [];
-            }
-
-            const candidateImdbId = String(
-                item?.imdb?.id ||
-                item?.imdb_id ||
-                item?.imdbId ||
-                ""
-            )
-                .trim()
-                .toLowerCase();
-
-            const candidateType = String(
-                item?.type ||
-                item?.tmdb?.type ||
-                ""
-            )
-                .trim()
-                .toLowerCase();
-
-            const candidateYear = Number(
-                item?.year ||
-                item?.release_year ||
-                0
-            ) || 0;
-
-            const exactImdbMatch =
-                candidateImdbId === id;
-
-            // Nếu API có IMDb ID thì phải khớp chính xác.
-            if (
-                candidateImdbId &&
-                !exactImdbMatch
-            ) {
-                console.warn(
-                    "[PHIMLONGTIENG] PHIMAPI IMDb LOOKUP REJECTED:",
-                    JSON.stringify({
-                        requestedImdbId: id,
-                        candidateImdbId,
-                        title: item?.name || ""
-                    })
-                );
-
-                return [];
-            }
-
-            const expectedSeries =
-                streamType === "series";
-
-            const seriesTypes = [
-                "series",
-                "tv",
-                "tvshow",
-                "tvshows"
-            ];
-
-            const movieTypes = [
-                "movie",
-                "single",
-                "phim-le"
-            ];
-
-            const typeMatches =
-                !candidateType ||
-                (
-                    expectedSeries
-                        ? !movieTypes.includes(candidateType)
-                        : !seriesTypes.includes(candidateType)
-                );
-
-            if (!typeMatches) {
-                console.warn(
-                    "[PHIMLONGTIENG] PHIMAPI TYPE MISMATCH:",
-                    JSON.stringify({
-                        imdbId: id,
-                        candidateType,
-                        streamType
-                    })
-                );
-
-                return [];
-            }
-
-            // Chỉ áp dụng year filter khi IMDb ID không được
-            // xác nhận trực tiếp từ dữ liệu trả về.
-            if (
-                !exactImdbMatch &&
-                targetYear &&
-                candidateYear &&
-                Math.abs(
-                    candidateYear - Number(targetYear)
-                ) > 1
-            ) {
-                console.warn(
-                    "[PHIMLONGTIENG] PHIMAPI YEAR MISMATCH:",
-                    JSON.stringify({
-                        imdbId: id,
-                        candidateYear,
-                        targetYear
-                    })
-                );
-
-                return [];
-            }
-
-            const titles = [
-                item?.name,
-                item?.origin_name,
-                item?.original_name,
-                item?.title
-            ]
-                .map(value =>
-                    String(value || "")
-                        .replace(/\s+/g, " ")
-                        .trim()
-                )
-                .filter(Boolean)
-                .filter(
-                    (value, index, list) =>
-                        list.indexOf(value) === index
-                );
-
-            console.log(
-                "[PHIMLONGTIENG] PHIMAPI IMDb TITLE LOOKUP COMPLETE:",
-                JSON.stringify({
-                    imdbId: id,
-                    exactImdbMatch,
-                    candidateYear,
-                    candidateType,
-                    count: titles.length,
-                    titles
-                })
-            );
-
-            return titles;
-
-        } catch (error) {
-            console.error(
-                "[PHIMLONGTIENG] PHIMAPI IMDb TITLE LOOKUP ERROR:",
-                JSON.stringify({
-                    imdbId: id,
-                    status: error?.response?.status || 0,
-                    code: error?.code || "",
-                    message:
-                        error?.message ||
-                        String(error)
-                })
-            );
-
-            return [];
-        }
-    })();
-
-    PLT_PHIMAPI_IMDB_TITLE_CACHE.set(
-        id,
-        {
-            expiresAt:
-                Date.now() +
-                6 * 60 * 60 * 1000,
-            promise
-        }
-    );
-
-    return await promise;
-}
-
 async function scrapePhimLongTieng(
     movieName,
     episodeNumber = null,
@@ -40700,35 +40483,32 @@ title:
         //
         // Đây chỉ là bước đưa ứng viên vào kiểm tra detail,
         // KHÔNG phải xác nhận ứng viên đúng phim.
-        // -----------------------------------------------------    
-        
-const pltLocalizedFallbackMatches =
-    (
-        supportStreamType === "series" ||
-        supportStreamType === "movie"
-    ) &&
-    pltTargetYear > 0 &&
-    pltDirectMatches.length === 0 &&
-    pltYearMatches.length === 0 &&
-    pltOriginalSeriesMatches.length === 0
-        ? ranked
-            .filter(candidate => {
-                if (
-                    !pltIsVietnameseVersion(candidate) ||
-                    pltIsSequelCandidate(candidate) ||
-                    Number(candidate?.score || 0) < 0
-                ) {
-                    return false;
-                }
+        // -----------------------------------------------------
 
-                return true;
-            })
-            .map(candidate => ({
-                ...candidate,
-                isLocalizedFallback: true
-            }))
-            .slice(0, 6)
-        : [];
+        
+        const pltLocalizedFallbackMatches =
+            (
+                supportStreamType === "series" ||
+                supportStreamType === "movie"
+            ) &&
+            pltTargetYear > 0 &&
+            pltDirectMatches.length === 0 &&
+            pltYearMatches.length === 0 &&
+            pltOriginalSeriesMatches.length === 0
+                ? ranked
+                    .filter(candidate => {
+                        if (
+                            !pltIsVietnameseVersion(candidate) ||
+                            pltIsSequelCandidate(candidate) ||
+                            Number(candidate?.score || 0) < 0
+                        ) {
+                            return false;
+                        }
+
+                        return true;
+                    })
+                    .slice(0, 6)
+                : [];
 
         const pltHasSafeLocalizedFallback =
             pltLocalizedFallbackMatches.length > 0;
@@ -41131,27 +40911,6 @@ const pltLocalizedFallbackMatches =
 
                     }
 
-                }
-
-                // Fallback chỉ được chấp nhận khi trang chi tiết
-                // xác nhận được danh tính qua ít nhất một tên đã biết.
-                // uniqueContextTitles bao gồm tên Universal Identity
-                // và các alias lấy từ PhimAPI.
-                if (
-                    selected.isLocalizedFallback &&
-                    contextBestSimilarity < 0.5
-                ) {
-                    console.log(
-                        "[PHIMLONGTIENG] REJECT FALLBACK: TITLE IDENTITY NOT CONFIRMED",
-                        {
-                            searchTitle: selected.title,
-                            detailTitle,
-                            contextBestSimilarity,
-                            knownTitles: uniqueContextTitles
-                        }
-                    );
-
-                    continue;
                 }
 
                 if (
@@ -51343,21 +51102,12 @@ const longtiengPromise = (async () => {
         const pltUseVerifiedIdentity =
             /^tt\d+$/i.test(pltIdentityImdbId) &&
             pltIdentityYear > 0;
-       
- 
+
         
         // ========================================================
-        // PHIMLONGTIENG — UNIVERSAL + METADATA + PHIMAPI IMDb
-        // Tra title variants độc lập theo IMDb ID.
-        // Chỉ tác động PhimLongTieng.
+        // PHIMLONGTIENG — UNIVERSAL + METADATA TITLE VARIANTS
+        // Dùng cùng cơ chế tập hợp tên tìm kiếm của Onflix.
         // ========================================================
-
-        const pltPhimApiTitleVariants =
-            await pltGetPhimApiImdbTitleVariants(
-                pltIdentityImdbId,
-                streamType,
-                movieYear
-            );
 
         const pltSearchTitleContext =
             movinaBuildProviderSearchContext(
@@ -51369,7 +51119,6 @@ const longtiengPromise = (async () => {
                     title: movieName,
 
                     titleVariants: [
-                        // Metadata hiện tại.
                         resolvedMetadata?.name,
                         resolvedMetadata?.origin_name,
                         resolvedMetadata?.original_name,
@@ -51385,10 +51134,7 @@ const longtiengPromise = (async () => {
                         resolvedMetadata?.alternative_titles,
                         resolvedMetadata?.other_names,
                         resolvedMetadata?.also_known_as,
-                        resolvedMetadata?.titles,
-
-                        // Tên lấy trực tiếp từ PhimAPI IMDb.
-                        pltPhimApiTitleVariants
+                        resolvedMetadata?.titles
                     ],
 
                     year: movieYear,
@@ -51408,21 +51154,6 @@ const longtiengPromise = (async () => {
 
         const pltIdentityTitles =
             pltSearchTitleContext.searchTitles;
-
-        console.log(
-            "[PHIMLONGTIENG] TITLE SOURCES:",
-            JSON.stringify({
-                imdbId: pltIdentityImdbId || null,
-                universalTitles:
-                    pltUniversalIdentity?.titles || [],
-                phimApiLookupCount:
-                    pltPhimApiTitleVariants.length,
-                phimApiTitles:
-                    pltPhimApiTitleVariants,
-                finalSearchTitles:
-                    pltIdentityTitles
-            })
-        );
 
 
         const supportContext = {
