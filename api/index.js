@@ -41275,96 +41275,104 @@ if (
                 // 14.6. EPISODES
                 // ==================================================
 
-                const episodes =
-                    [];
+                
+                // ==================================================
+                // 14.6. EPISODES
+                // Đọc trực tiếp các liên kết /phim/{slug}/tap-{number}
+                // Không phụ thuộc cấu trúc thẻ li.
+                // ==================================================
 
-                const epLiRegex =
-                    /<li\b[^>]*>([\s\S]*?)<\/li>/gi;
+                const episodes = [];
+                const episodeUrlSet = new Set();
 
-                let ep;
+                const $episodePage =
+                    cheerio.load(movieHtml);
 
-                while (
-                    (
-                        ep =
-                            epLiRegex.exec(
-                                movieHtml
-                            )
-                    ) !== null
-                ) {
+                $episodePage("a[href]").each((_, element) => {
+                    const $a =
+                        $episodePage(element);
 
-                    const block =
-                        ep[1];
+                    const rawHref =
+                        String(
+                            $a.attr("href") || ""
+                        ).trim();
 
-                    const hrefMatch =
-                        block.match(
-                            /<a\b[^>]*href=["']([^"']+)["'][^>]*>/i
-                        );
-
-                    if (
-                        !hrefMatch
-                    ) {
-                        continue;
-                    }
+                    if (!rawHref) return;
 
                     const href =
                         absUrl(
-                            hrefMatch[1],
+                            rawHref,
                             selected.href
                         );
 
-                    if (
-                        !href
-                    ) {
-                        continue;
+                    if (!href) return;
+
+                    let episodePath = "";
+
+                    try {
+                        episodePath =
+                            new URL(href).pathname;
+                    } catch (_) {
+                        return;
                     }
 
-                    const rawText =
-                        block
-                            .replace(
-                                /<[^>]+>/g,
-                                " "
-                            )
-                            .replace(
-                                /\s+/g,
-                                " "
-                            )
-                            .trim();
-
-                    let number =
-                        null;
-
-                    const numMatch =
-                        rawText.match(
-                            /(?:tập|tap|episode|ep)\s*0*(\d+)\b/i
-                        ) ||
-                        rawText.match(
-                            /^\s*0*(\d+)\s*$/
+                    const episodePathMatch =
+                        episodePath.match(
+                            /^\/phim\/[^/]+\/tap-([^/?#]+)\/?$/i
                         );
 
-                    if (
-                        numMatch
-                    ) {
-
-                        number =
-                            Number(
-                                numMatch[1]
-                            );
-
+                    if (!episodePathMatch) {
+                        return;
                     }
 
-                    episodes.push({
+                    if (episodeUrlSet.has(href)) {
+                        return;
+                    }
 
+                    episodeUrlSet.add(href);
+
+                    const rawText =
+                        String(
+                            $a.text() || ""
+                        )
+                            .replace(/\s+/g, " ")
+                            .trim();
+
+                    const episodeSlug =
+                        episodePathMatch[1];
+
+                    const numberMatch =
+                        episodeSlug.match(
+                            /^0*(\d+)$/
+                        );
+
+                    const number =
+                        numberMatch
+                            ? Number(numberMatch[1])
+                            : null;
+
+                    episodes.push({
                         name:
                             rawText ||
-                            "Lồng Tiếng",
+                            (
+                                number !== null
+                                    ? `Tập ${number}`
+                                    : "Tập Full"
+                            ),
 
                         number,
 
                         href
-
                     });
+                });
 
-                }
+                // Sắp xếp tập theo số tăng dần.
+                episodes.sort((a, b) => {
+                    if (a.number === null) return 1;
+                    if (b.number === null) return -1;
+
+                    return a.number - b.number;
+                });
 
                 console.log(
                     "[PHIMLONGTIENG] Candidate episodes:",
