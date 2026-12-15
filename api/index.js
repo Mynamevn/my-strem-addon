@@ -52103,7 +52103,7 @@ const externalStreams = [
     // -------------------------------------------------
     // FALLBACK 1 — PHIMLONGTIENG
     // -------------------------------------------------
-    {
+        {
         name:
             "🌐 [Fallback] PhimLongTieng",
 
@@ -52112,9 +52112,10 @@ const externalStreams = [
             movieName,
 
         externalUrl:
-            "https://phimlongtieng.link/search/" +
-            toSlug(movieName) +
-            "/"
+            "https://my-strem-addon.vercel.app/plt-fallback?title=" +
+            encodeURIComponent(
+                movieName
+            )
     },
 
     // -------------------------------------------------
@@ -52776,6 +52777,111 @@ app.use(
 
         next();
 
+    }
+);
+
+/* ============================================================
+   [ROUTE-PLT-001] [PROVIDERS: PHIMLONGTIENG]
+   PHIMLONGTIENG DYNAMIC DOMAIN FALLBACK
+   ============================================================ */
+
+app.get(
+    "/plt-fallback",
+    async (req, res) => {
+
+        const title =
+            String(
+                req.query.title || ""
+            ).trim();
+
+        if (!title) {
+            res
+                .status(400)
+                .send("Missing PhimLongTieng title");
+
+            return;
+        }
+
+        const slug =
+            toSlug(title);
+
+        const sourceSearchUrl =
+            "https://phimlongtieng.link/search/" +
+            slug +
+            "/";
+
+        try {
+
+            console.log(
+                "[PHIMLONGTIENG FALLBACK] RESOLVE START:",
+                sourceSearchUrl
+            );
+
+            const response =
+                await axios.get(
+                    sourceSearchUrl,
+                    {
+                        timeout: 12000,
+
+                        maxRedirects: 8,
+
+                        headers: {
+                            "User-Agent":
+                                "Mozilla/5.0"
+                        },
+
+                        validateStatus:
+                            status =>
+                                status >= 200 &&
+                                status < 400
+                    }
+                );
+
+            const resolvedUrl =
+                response?.request?.res?.responseUrl ||
+                sourceSearchUrl;
+
+            const finalUrl =
+                new URL(
+                    resolvedUrl
+                );
+
+            if (
+                finalUrl.protocol !==
+                "https:"
+            ) {
+                throw new Error(
+                    "Invalid redirect protocol"
+                );
+            }
+
+            console.log(
+                "[PHIMLONGTIENG FALLBACK] FINAL DOMAIN:",
+                finalUrl.origin
+            );
+
+            console.log(
+                "[PHIMLONGTIENG FALLBACK] FINAL URL:",
+                finalUrl.href
+            );
+
+            res.redirect(
+                302,
+                finalUrl.href
+            );
+
+        } catch (error) {
+
+            console.error(
+                "[PHIMLONGTIENG FALLBACK] RESOLVE ERROR:",
+                error?.message || error
+            );
+
+            res.redirect(
+                302,
+                sourceSearchUrl
+            );
+        }
     }
 );
 
