@@ -39725,18 +39725,20 @@ title:
                     /\s+/g,
                     " "
                 );
-
+        
         const yearPatterns = [
-
+            // Ưu tiên năm nằm ngay sau nhãn năm sản xuất/phát hành.
             /năm\s*(?:sản xuất|phát hành)[^0-9]{0,80}(19\d{2}|20\d{2})/i,
 
-            /(?:năm|year)[^0-9]{0,50}(19\d{2}|20\d{2})/i,
+            // Chỉ nhận nhãn "Năm: 2001" hoặc "Year: 2001".
+            // Không nhận các mục điều hướng như "Phim bộ theo năm 2026".
+            /\b(?:năm|year)\s*:\s*(19\d{2}|20\d{2})/i,
 
             /datePublished["']?\s*[:=]\s*["'](19\d{2}|20\d{2})/i,
 
             /releaseDate["']?\s*[:=]\s*["'](19\d{2}|20\d{2})/i
-
         ];
+
 
         for (
             const regex
