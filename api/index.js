@@ -40531,26 +40531,52 @@ title:
 
         const pltHasDistinctiveTitleWordMatch = (candidate) => {
 
-            const candidateWords =
-                new Set(
-                    pltNormalizeCandidateText(candidate?.title)
-                        .split(" ")
-                        .filter(word => word.length >= 5)
-                );
+    const pltDistinctiveStopWords = new Set([
+        "xem",
+        "phan",
+        "part",
+        "season",
+        "mua",
+        "the",
+        "a",
+        "an",
+        "of",
+        "and"
+    ]);
 
-            return pltTargetTitleWordSets.some(targetWords => {
+    const candidateWords =
+        new Set(
+            pltNormalizeCandidateText(candidate?.title)
+                .split(" ")
+                .filter(word =>
+                    word.length >= 2 &&
+                    !pltDistinctiveStopWords.has(word) &&
+                    !/^\d+$/.test(word)
+                )
+        );
 
-                const sharedDistinctiveWords =
-                    targetWords.filter(word =>
-                        word.length >= 5 &&
-                        candidateWords.has(word)
-                    );
+    return pltTargetTitleWordSets.some(targetWords => {
 
-                return sharedDistinctiveWords.length >= 1;
+        const sharedDistinctiveWords =
+            targetWords.filter(word =>
+                word.length >= 2 &&
+                !pltDistinctiveStopWords.has(word) &&
+                !/^\d+$/.test(word) &&
+                candidateWords.has(word)
+            );
 
-            });
+        // Từ đặc trưng dài vẫn được chấp nhận như logic cũ.
+        // Với tên Việt ngắn, yêu cầu ít nhất 2 từ trùng.
+        return (
+            sharedDistinctiveWords.some(
+                word => word.length >= 5
+            ) ||
+            sharedDistinctiveWords.length >= 2
+        );
 
-        };
+    });
+
+};
 
         const pltIsOriginalSeriesCandidate = (candidate) => {
             const title = pltNormalizeCandidateText(
