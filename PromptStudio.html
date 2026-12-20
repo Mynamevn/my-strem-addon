@@ -1,0 +1,1076 @@
+﻿<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>AI Prompt Studio — Trạm Quản Lý Master Prompt</title>
+  <style>
+    :root {
+      --bg-app: #0f172a; --bg-sidebar: #1e293b; --bg-card: #1e293b; --bg-input: #0f172a;
+      --border: #334155; --primary: #3b82f6; --primary-hover: #2563eb;
+      --success: #10b981; --danger: #ef4444; --text-main: #f8fafc; --text-muted: #94a3b8; --accent: #8b5cf6;
+    }
+    * { box-sizing: border-box; margin: 0; padding: 0; font-family: 'Segoe UI', system-ui, sans-serif; }
+    body { background: var(--bg-app); color: var(--text-main); display: flex; height: 100vh; overflow: hidden; }
+    .sidebar { width: 310px; background: var(--bg-sidebar); border-right: 1px solid var(--border); display: flex; flex-direction: column; flex-shrink: 0; }
+    .brand { padding: 16px 18px; border-bottom: 1px solid var(--border); display: flex; align-items: center; justify-content: space-between; }
+    .brand h1 { font-size: 16px; font-weight: 700; color: #fff; }
+    .btn-add-tab { background: var(--primary); color: white; border: none; padding: 6px 12px; border-radius: 6px; font-size: 13px; font-weight: 600; cursor: pointer; }
+    .btn-add-tab:hover { background: var(--primary-hover); }
+    .search-box { padding: 10px 12px 4px 12px; }
+    .search-box input { width: 100%; background: var(--bg-input); border: 1px solid var(--border); color: var(--text-main); padding: 8px 12px; border-radius: 8px; font-size: 13px; outline: none; }
+    .search-box input:focus { border-color: var(--primary); }
+    .tab-list { flex: 1; overflow-y: auto; padding: 8px 12px 12px 12px; display: flex; flex-direction: column; gap: 6px; }
+    .tab-item { display: flex; align-items: center; justify-content: space-between; padding: 10px 12px; border-radius: 8px; cursor: pointer; border: 1px solid transparent; color: var(--text-muted); }
+    .tab-item:hover { background: rgba(255, 255, 255, 0.04); color: var(--text-main); }
+    .tab-item.active { background: rgba(59, 130, 246, 0.15); border-color: rgba(59, 130, 246, 0.4); color: #fff; font-weight: 600; }
+    .tab-title { font-size: 14px; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; max-width: 155px; }
+    .tab-controls { display: flex; gap: 3px; opacity: 0.4; }
+    .tab-item:hover .tab-controls, .tab-item.active .tab-controls { opacity: 1; }
+    .icon-btn { background: rgba(255, 255, 255, 0.08); border: none; color: var(--text-main); width: 22px; height: 22px; border-radius: 4px; font-size: 11px; cursor: pointer; }
+    .icon-btn:hover { background: var(--primary); }
+    .sidebar-footer { padding: 12px; border-top: 1px solid var(--border); display: flex; gap: 8px; }
+    .btn-secondary { flex: 1; background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border); color: var(--text-main); padding: 8px; border-radius: 6px; font-size: 12px; cursor: pointer; text-align: center; }
+    .btn-secondary:hover { background: rgba(255, 255, 255, 0.12); }
+    .main { flex: 1; display: flex; flex-direction: column; overflow: hidden; }
+    .topbar { padding: 14px 24px; border-bottom: 1px solid var(--border); background: rgba(30, 41, 59, 0.5); display: flex; align-items: center; justify-content: space-between; flex-wrap: wrap; gap: 12px; }
+    .topbar-left { display: flex; align-items: center; gap: 12px; }
+    .active-tab-name { font-size: 18px; font-weight: 700; cursor: pointer; }
+    .active-tab-name:hover { color: #60a5fa; text-decoration: underline; }
+    .mode-switch { display: flex; background: var(--bg-input); padding: 3px; border-radius: 8px; border: 1px solid var(--border); }
+    .mode-btn { padding: 6px 14px; border: none; background: transparent; color: var(--text-muted); font-size: 13px; font-weight: 600; border-radius: 6px; cursor: pointer; }
+    .mode-btn.active { background: var(--primary); color: #fff; }
+    .quick-links { display: flex; align-items: center; gap: 8px; }
+    .quick-links span { font-size: 12px; color: var(--text-muted); }
+    .ai-link { text-decoration: none; color: var(--text-main); background: rgba(255, 255, 255, 0.07); border: 1px solid var(--border); padding: 5px 10px; border-radius: 6px; font-size: 12px; font-weight: 500; }
+    .ai-link:hover { border-color: var(--primary); background: rgba(59, 130, 246, 0.15); }
+    .workspace { flex: 1; overflow-y: auto; padding: 24px; display: flex; gap: 24px; }
+    .panel { background: var(--bg-card); border: 1px solid var(--border); border-radius: 12px; padding: 20px; display: flex; flex-direction: column; gap: 14px; }
+    .panel-form { flex: 1.2; overflow-y: auto; }
+    .panel-preview { flex: 1; display: flex; flex-direction: column; }
+    .panel-header { display: flex; align-items: center; justify-content: space-between; border-bottom: 1px solid var(--border); padding-bottom: 12px; gap: 8px; }
+    .panel-header h2 { font-size: 15px; font-weight: 600; color: #e2e8f0; }
+    .preset-bar { display: flex; align-items: center; gap: 6px; background: rgba(15, 23, 42, 0.7); padding: 8px 10px; border-radius: 8px; border: 1px solid var(--border); }
+    .preset-bar select { flex: 1; background: var(--bg-card); border: 1px solid var(--border); color: var(--text-main); padding: 6px 10px; border-radius: 6px; font-size: 12px; outline: none; cursor: pointer; }
+    .btn-preset { background: rgba(59, 130, 246, 0.15); border: 1px solid rgba(59, 130, 246, 0.4); color: #93c5fd; padding: 6px 10px; border-radius: 6px; font-size: 12px; font-weight: 600; cursor: pointer; white-space: nowrap; }
+    .btn-preset:hover { background: var(--primary); color: #fff; }
+    .btn-preset-del { background: rgba(239, 68, 68, 0.12); border: 1px solid rgba(239, 68, 68, 0.3); color: #fca5a5; padding: 6px 8px; border-radius: 6px; font-size: 12px; cursor: pointer; }
+    .btn-preset-del:hover { background: var(--danger); color: #fff; }
+    .field-group { display: flex; flex-direction: column; gap: 6px; position: relative; }
+    .field-group label { font-size: 13px; font-weight: 600; color: #cbd5e1; }
+    .field-hint { font-size: 12px; color: var(--text-muted); line-height: 1.5; }
+    .field-group input, textarea { width: 100%; background: var(--bg-input); border: 1px solid var(--border); color: var(--text-main); padding: 10px 12px; border-radius: 8px; font-size: 14px; outline: none; }
+    .field-group input:focus, textarea:focus { border-color: var(--primary); }
+    textarea { resize: vertical; min-height: 90px; line-height: 1.5; }
+    .combo-wrap { position: relative; display: flex; align-items: center; }
+    .combo-wrap input { padding-right: 36px; }
+    .combo-arrow { position: absolute; right: 6px; background: rgba(255,255,255,0.08); border: none; color: #cbd5e1; width: 26px; height: 26px; border-radius: 6px; cursor: pointer; font-size: 11px; display: flex; align-items: center; justify-content: center; }
+    .combo-arrow:hover { background: var(--primary); color: #fff; }
+    .combo-menu { position: absolute; top: calc(100% + 4px); left: 0; right: 0; background: #1e293b; border: 1px solid var(--primary); border-radius: 8px; box-shadow: 0 10px 25px rgba(0,0,0,0.6); z-index: 100; max-height: 200px; overflow-y: auto; display: none; flex-direction: column; }
+    .combo-menu.open { display: flex; }
+    .combo-item { padding: 9px 12px; font-size: 13px; color: #e2e8f0; cursor: pointer; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .combo-item:last-child { border-bottom: none; }
+    .combo-item:hover { background: var(--primary); color: #fff; }
+    .modal-backdrop { position: fixed; inset: 0; background: rgba(0,0,0,0.65); display: none; align-items: center; justify-content: center; z-index: 1000; }
+    .modal-backdrop.open { display: flex; }
+    .modal-box { background: #1e293b; border: 1px solid var(--border); border-radius: 12px; padding: 20px; width: 420px; max-width: 92vw; display: flex; flex-direction: column; gap: 14px; box-shadow: 0 20px 40px rgba(0,0,0,0.6); }
+    .modal-box h3 { font-size: 16px; color: #fff; }
+    .emoji-grid { display: grid; grid-template-columns: repeat(10, 1fr); gap: 6px; background: #0f172a; padding: 10px; border-radius: 8px; border: 1px solid var(--border); }
+    .emoji-btn { background: transparent; border: 1px solid transparent; font-size: 18px; padding: 4px; border-radius: 6px; cursor: pointer; }
+    .emoji-btn:hover { background: rgba(59,130,246,0.25); border-color: var(--primary); }
+    .modal-actions { display: flex; justify-content: flex-end; gap: 8px; margin-top: 4px; }
+    .preview-box { flex: 1; font-family: 'Consolas', monospace; font-size: 13px; background: #0b1120; color: #a5b4fc; padding: 14px; border-radius: 8px; border: 1px solid var(--border); overflow-y: auto; white-space: pre-wrap; line-height: 1.5; scroll-behavior: smooth; }
+    .action-bar { display: flex; gap: 10px; margin-top: 8px; }
+    .btn-primary-lg { flex: 1; background: linear-gradient(135deg, var(--primary), var(--accent)); color: white; border: none; padding: 13px 20px; border-radius: 8px; font-size: 15px; font-weight: 700; cursor: pointer; box-shadow: 0 4px 14px rgba(59, 130, 246, 0.35); }
+    .btn-primary-lg:hover { opacity: 0.92; }
+    .btn-clear { background: rgba(255, 255, 255, 0.06); border: 1px solid var(--border); color: var(--text-muted); padding: 0 16px; border-radius: 8px; cursor: pointer; font-size: 13px; }
+    .btn-danger { background: rgba(239, 68, 68, 0.15); border: 1px solid rgba(239, 68, 68, 0.4); color: #fca5a5; padding: 8px 14px; border-radius: 6px; cursor: pointer; font-size: 13px; font-weight: 600; }
+    .btn-danger:hover { background: var(--danger); color: #fff; }
+    .btn-save { background: var(--success); color: #fff; border: none; padding: 10px 20px; border-radius: 8px; font-size: 14px; font-weight: 700; cursor: pointer; }
+    .toast { position: fixed; bottom: 24px; right: 24px; background: var(--success); color: #fff; padding: 12px 20px; border-radius: 8px; font-weight: 600; font-size: 14px; box-shadow: 0 10px 25px rgba(0, 0, 0, 0.4); transform: translateY(100px); opacity: 0; transition: 0.3s; z-index: 999; }
+    .toast.show { transform: translateY(0); opacity: 1; }
+    .badge { background: rgba(139, 92, 246, 0.2); color: #c4b5fd; padding: 3px 9px; border-radius: 99px; font-size: 11px; font-weight: 600; white-space: nowrap; }
+    .badge-stats { background: rgba(16, 185, 129, 0.15); color: #6ee7b7; border: 1px solid rgba(16, 185, 129, 0.3); }
+    /* CSS riêng cho Thư viện Thể loại nhạc mẫu */
+    .music-toolbar { display: flex; gap: 8px; margin-bottom: 4px; }
+    .music-search-bar { flex: 1; background: var(--bg-input); border: 1px solid var(--primary); color: var(--text-main); padding: 10px 14px; border-radius: 8px; font-size: 14px; outline: none; }
+    .music-sort-select { background: var(--bg-input); border: 1px solid var(--border); color: var(--text-main); padding: 0 12px; border-radius: 8px; font-size: 13px; font-weight: 600; outline: none; cursor: pointer; min-width: 175px; }
+    .music-sort-select:focus { border-color: var(--primary); }
+    .music-card { background: rgba(15, 23, 42, 0.75); border: 1px solid var(--border); border-radius: 10px; padding: 14px; display: flex; flex-direction: column; gap: 10px; transition: 0.2s; }
+    .music-card:hover { border-color: rgba(59, 130, 246, 0.5); }
+    .music-card-header { display: flex; justify-content: space-between; align-items: center; gap: 10px; border-bottom: 1px solid rgba(255,255,255,0.06); padding-bottom: 8px; }
+    .music-title { font-size: 15px; font-weight: 700; color: #38bdf8; }
+    .btn-copy-all { background: linear-gradient(135deg, var(--primary), var(--accent)); color: #fff; border: none; padding: 6px 12px; border-radius: 6px; font-size: 12px; font-weight: 700; cursor: pointer; white-space: nowrap; }
+    .btn-copy-all:hover { opacity: 0.9; }
+    .music-combined-box { background: #0b1120; border: 1px dashed rgba(139, 92, 246, 0.4); padding: 8px 10px; border-radius: 6px; font-size: 12px; color: #c4b5fd; line-height: 1.4; }
+    .music-field-row { display: flex; justify-content: space-between; align-items: flex-start; gap: 10px; background: rgba(30, 41, 59, 0.65); padding: 7px 10px; border-radius: 6px; font-size: 13px; line-height: 1.4; }
+    .music-field-text { color: #e2e8f0; word-break: break-word; }
+    .music-field-label { color: #94a3b8; font-weight: 700; margin-right: 4px; }
+    .btn-copy-mini { background: rgba(255, 255, 255, 0.08); border: 1px solid var(--border); color: #cbd5e1; padding: 3px 9px; border-radius: 5px; font-size: 11px; font-weight: 600; cursor: pointer; flex-shrink: 0; }
+    .btn-copy-mini:hover { background: var(--primary); color: #fff; border-color: var(--primary); }
+
+  </style>
+</head>
+<body>
+  <aside class="sidebar">
+    <div class="brand">
+      <h1>⚡ Prompt Studio</h1>
+      <button class="btn-add-tab" onclick="createNewTab()">+ Thêm Tab</button>
+    </div>
+    <div class="search-box">
+      <input type="text" id="tabSearchInput" placeholder="🔍 Tìm nhanh Tab..." oninput="renderSidebar()" />
+    </div>
+    <div class="tab-list" id="tabList"></div>
+    <div class="sidebar-footer">
+      <button class="btn-secondary" onclick="exportData()">💾 Sao lưu</button>
+      <label class="btn-secondary">📂 Nạp file<input type="file" id="importFile" accept=".json" style="display:none" onchange="importData(event)" /></label>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-left">
+        <span class="active-tab-name" id="activeTabTitle" title="Bấm để đổi tên & chọn Icon" onclick="renameTab(activeTabId)">Tên Tab</span>
+        <div class="mode-switch">
+          <button class="mode-btn active" id="btnModeUse" onclick="switchMode('use')">🚀 Điền Input</button>
+          <button class="mode-btn" id="btnModeEdit" onclick="switchMode('edit')">⚙️ Cấu hình Prompt</button>
+        </div>
+      </div>
+      <div class="quick-links">
+        <span>Mở nhanh:</span>
+        <a href="https://chatgpt.com" target="_blank" class="ai-link">ChatGPT ↗</a>
+        <a href="https://google.com" target="_blank" class="ai-link">Gemini ↗</a>
+        <a href="https://claude.ai" target="_blank" class="ai-link">Claude ↗</a>
+        <a href="https://labs.google" target="_blank" class="ai-link">Flow ↗</a>
+      </div>
+    </header>
+
+    <div class="workspace" id="useWorkspace">
+      <section class="panel panel-form">
+        <div class="panel-header">
+          <h2>📝 Nhập dữ liệu đầu vào (Tự động lưu nháp)</h2>
+          <span class="badge" id="fieldCountBadge">0 ô nhập</span>
+        </div>
+        <div class="preset-bar">
+          <select id="presetSelect" onchange="applyPreset()">
+            <option value="">📁 Chọn bộ thông số mẫu (Preset)...</option>
+          </select>
+          <button class="btn-preset" onclick="saveCurrentAsPreset()">+ Lưu Preset</button>
+          <button class="btn-preset-del" onclick="deleteSelectedPreset()">🗑️</button>
+        </div>
+        <div id="dynamicFieldsContainer" style="display:flex; flex-direction:column; gap:14px;"></div>
+        <div class="action-bar">
+          <button class="btn-primary-lg" onclick="copyFinalPrompt()">📋 Tạo Lệnh Hoàn Chỉnh & Copy</button>
+          <button class="btn-clear" onclick="clearInputs()">Làm mới</button>
+        </div>
+      </section>
+
+      <section class="panel panel-preview">
+        <div class="panel-header">
+          <h2>👁️ Xem trước Lệnh hoàn chỉnh</h2>
+          <span class="badge badge-stats" id="wordCountBadge">0 từ • 0 ký tự</span>
+        </div>
+        <div class="preview-box" id="finalPreview"></div>
+      </section>
+    </div>
+
+    <div class="workspace" id="editWorkspace" style="display:none;">
+      <section class="panel" style="flex:1;">
+        <div class="panel-header">
+          <h2>⚙️ Chỉnh sửa Tab & Master Prompt</h2>
+          <button class="btn-danger" onclick="deleteCurrentTab()">🗑️ Xóa Tab này</button>
+        </div>
+        <div class="field-group">
+          <label>Chọn nhanh biểu tượng (Icon) & Tên hiển thị của Tab:</label>
+          <div class="emoji-grid" id="editEmojiGrid" style="grid-template-columns: repeat(20, 1fr); margin-bottom: 4px;"></div>
+          <input type="text" id="editTabName" placeholder="Ví dụ: 🎬 Tạo MV AI 4K" />
+        </div>
+        <div class="field-group" style="flex:1;">
+          <label>Nội dung Master Prompt gốc của bạn:</label>
+          <textarea id="editMasterTemplate" style="flex:1; min-height:260px; font-family:Consolas, monospace;" placeholder="Dán toàn bộ Master Prompt của bạn vào đây..."></textarea>
+          <div class="field-hint">💡 Phần mềm tự động nhận diện mọi dòng nằm dưới tiêu đề <b>INPUT</b>.</div>
+        </div>
+        <div>
+          <button class="btn-save" onclick="saveTabConfig()">💾 Lưu Cấu Hình Tab</button>
+        </div>
+      </section>
+    </div>
+  </main>
+
+  <div class="modal-backdrop" id="renameModal" onclick="if(event.target===this) closeRenameModal()">
+    <div class="modal-box">
+      <h3>✏️ Đổi tên & Chọn Icon cho Tab</h3>
+      <div class="field-group">
+        <label>Bấm chọn nhanh biểu tượng (Icon):</label>
+        <div class="emoji-grid" id="emojiGrid"></div>
+      </div>
+      <div class="field-group">
+        <label>Tên Tab:</label>
+        <input type="text" id="modalTabNameInput" placeholder="Nhập tên Tab..." onkeydown="if(event.key==='Enter') confirmRenameTab()" />
+      </div>
+      <div class="modal-actions">
+        <button class="btn-clear" style="padding:8px 14px;" onclick="closeRenameModal()">Hủy</button>
+        <button class="btn-save" style="padding:8px 16px;" onclick="confirmRenameTab()">Lưu tên</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="toast" id="toast">✅ Đã copy lệnh hoàn chỉnh!</div>
+  <script>
+    const STORAGE_KEY = 'prompt_studio_tabs_v1';
+    const DRAFTS_KEY = 'prompt_studio_drafts_v1';
+    const PRESETS_KEY = 'prompt_studio_presets_v1';
+    const EMOJI_LIST = ['🎬', '🎙️', '🧩', '🎭', '☸️', '🚀', '🎨', '📸', '✨', '🎵', '📺', '📝', '🤖', '🔥', '💡', '🌟', '🧘', '🎤', '🎥', '👑'];
+    const DEFAULT_TABS = [
+      {
+        id: 'tab_demo_1',
+        name: '🎬 Mẫu 1: MV AI 4K',
+        template: 'Hãy đóng vai Đạo diễn Hình ảnh (DOP) và Biên kịch MV AI chuyên nghiệp.\n\n# INPUT CỦA BẠN\n- Lời bài hát: [Dán lời bài hát vào đây]\n- Thể loại nhạc: [Ballad buồn / Pop sôi động / Rock / R&B]'
+      }
+    ];
+
+    let tabs = new Array();
+    let activeTabId = null;
+    let renamingTabId = null;
+    let userValues = {};
+    let tabPresets = {};
+
+    function init() {
+      const saved = localStorage.getItem(STORAGE_KEY);
+      if (saved) {
+        try { tabs = JSON.parse(saved); } catch (e) { tabs = DEFAULT_TABS.slice(); }
+      } else {
+        tabs = DEFAULT_TABS.slice();
+        saveToStorage();
+      }
+
+      const savedDrafts = localStorage.getItem(DRAFTS_KEY);
+      if (savedDrafts) {
+        try { userValues = JSON.parse(savedDrafts); } catch (e) { userValues = {}; }
+      }
+
+      const savedPresets = localStorage.getItem(PRESETS_KEY);
+      if (savedPresets) {
+        try { tabPresets = JSON.parse(savedPresets); } catch (e) { tabPresets = {}; }
+      }
+
+      if (tabs.length > 0) activeTabId = tabs.at(0).id;
+      initEmojiGrid();
+      renderSidebar();
+      loadActiveTab();
+
+      document.addEventListener('click', (e) => {
+        if (!e.target.closest('.combo-wrap')) {
+          document.querySelectorAll('.combo-menu.open').forEach(m => m.classList.remove('open'));
+        }
+      });
+    }
+
+    function saveDrafts() { localStorage.setItem(DRAFTS_KEY, JSON.stringify(userValues)); }
+    function savePresetsStorage() { localStorage.setItem(PRESETS_KEY, JSON.stringify(tabPresets)); }
+    function saveToStorage() { localStorage.setItem(STORAGE_KEY, JSON.stringify(tabs)); }
+
+    function applyEmojiToInput(inputEl, emoji) {
+      const current = inputEl.value.trim();
+      const hasLeadingEmoji = EMOJI_LIST.some(em => current.startsWith(em));
+      if (hasLeadingEmoji) {
+        const firstSpace = current.indexOf(' ');
+        const textOnly = firstSpace !== -1 ? current.slice(firstSpace + 1) : '';
+        inputEl.value = emoji + ' ' + textOnly;
+      } else {
+        inputEl.value = emoji + ' ' + current;
+      }
+      inputEl.focus();
+    }
+
+    function initEmojiGrid() {
+      const grids = [
+        { gridId: 'emojiGrid', inputId: 'modalTabNameInput' },
+        { gridId: 'editEmojiGrid', inputId: 'editTabName' }
+      ];
+      grids.forEach(cfg => {
+        const grid = document.getElementById(cfg.gridId);
+        if (!grid) return;
+        grid.innerHTML = '';
+        EMOJI_LIST.forEach(emoji => {
+          const btn = document.createElement('button');
+          btn.type = 'button';
+          btn.className = 'emoji-btn';
+          btn.textContent = emoji;
+          btn.onclick = () => applyEmojiToInput(document.getElementById(cfg.inputId), emoji);
+          grid.appendChild(btn);
+        });
+      });
+    }
+    function renameTab(tabId) {
+      const tab = tabs.find(t => t.id === tabId);
+      if (!tab) return;
+      renamingTabId = tabId;
+      document.getElementById('modalTabNameInput').value = tab.name;
+      document.getElementById('renameModal').classList.add('open');
+      setTimeout(() => document.getElementById('modalTabNameInput').focus(), 50);
+    }
+
+    function closeRenameModal() {
+      document.getElementById('renameModal').classList.remove('open');
+      renamingTabId = null;
+    }
+
+    function confirmRenameTab() {
+      const tab = tabs.find(t => t.id === renamingTabId);
+      const newName = document.getElementById('modalTabNameInput').value.trim();
+      if (tab && newName) {
+        tab.name = newName;
+        saveToStorage();
+        renderSidebar();
+        if (tab.id === activeTabId) {
+          document.getElementById('activeTabTitle').textContent = tab.name;
+          document.getElementById('editTabName').value = tab.name;
+        }
+        showToast('✏️ Đã cập nhật tên & Icon cho Tab!');
+      }
+      closeRenameModal();
+    }
+
+    function duplicateTab(tabId) {
+      const idx = tabs.findIndex(t => t.id === tabId);
+      if (idx === -1) return;
+      const source = tabs.at(idx);
+      const newId = 'tab_' + Date.now();
+      const copyTab = {
+        id: newId,
+        name: source.name + ' (Bản sao)',
+        template: source.template
+      };
+      tabs.splice(idx + 1, 0, copyTab);
+      if (userValues[tabId]) {
+        userValues[newId] = JSON.parse(JSON.stringify(userValues[tabId]));
+        saveDrafts();
+      }
+      activeTabId = newId;
+      saveToStorage();
+      renderSidebar();
+      loadActiveTab();
+      showToast('📋 Đã nhân bản Tab thành công!');
+    }
+
+    function renderSidebar() {
+      const list = document.getElementById('tabList');
+      const query = (document.getElementById('tabSearchInput')?.value || '').toLowerCase().trim();
+      list.innerHTML = '';
+
+      tabs.forEach((tab, index) => {
+        if (query && !tab.name.toLowerCase().includes(query)) return;
+
+        const item = document.createElement('div');
+        item.className = 'tab-item' + (tab.id === activeTabId ? ' active' : '');
+        item.onclick = () => { activeTabId = tab.id; renderSidebar(); loadActiveTab(); };
+
+        const title = document.createElement('span');
+        title.className = 'tab-title';
+        title.textContent = tab.name;
+        title.title = tab.name;
+
+        const controls = document.createElement('div');
+        controls.className = 'tab-controls';
+
+        const editBtn = document.createElement('button');
+        editBtn.className = 'icon-btn';
+        editBtn.textContent = '✏️';
+        editBtn.title = 'Đổi tên & Icon';
+        editBtn.onclick = (e) => { e.stopPropagation(); renameTab(tab.id); };
+        controls.appendChild(editBtn);
+
+        const dupBtn = document.createElement('button');
+        dupBtn.className = 'icon-btn';
+        dupBtn.textContent = '📋';
+        dupBtn.title = 'Nhân bản Tab này';
+        dupBtn.onclick = (e) => { e.stopPropagation(); duplicateTab(tab.id); };
+        controls.appendChild(dupBtn);
+
+        if (!query && index > 0) {
+          const upBtn = document.createElement('button');
+          upBtn.className = 'icon-btn';
+          upBtn.textContent = '▲';
+          upBtn.onclick = (e) => { e.stopPropagation(); moveTab(index, -1); };
+          controls.appendChild(upBtn);
+        }
+        if (!query && index < tabs.length - 1) {
+          const downBtn = document.createElement('button');
+          downBtn.className = 'icon-btn';
+          downBtn.textContent = '▼';
+          downBtn.onclick = (e) => { e.stopPropagation(); moveTab(index, 1); };
+          controls.appendChild(downBtn);
+        }
+
+        item.appendChild(title);
+        item.appendChild(controls);
+        list.appendChild(item);
+      });
+    }
+
+    function moveTab(index, direction) {
+      const newIndex = index + direction;
+      if (newIndex < 0 || newIndex >= tabs.length) return;
+      const temp = tabs.at(index);
+      tabs[index] = tabs.at(newIndex);
+      tabs[newIndex] = temp;
+      saveToStorage();
+      renderSidebar();
+    }
+
+    function createNewTab() {
+      const newId = 'tab_' + Date.now();
+      tabs.push({
+        id: newId,
+        name: '✨ Tab Mới ' + (tabs.length + 1),
+        template: 'Hãy đóng vai chuyên gia...\n(Dán Master Prompt của bạn vào đây)\n\n# INPUT\n- Chủ đề chính: [Nhập chủ đề]\n- Phong cách: [Tự nhiên / Điện ảnh / Hài hước]\n- Nội dung chi tiết: [Dán nội dung vào đây]'
+      });
+      activeTabId = newId;
+      saveToStorage();
+      renderSidebar();
+      loadActiveTab();
+      switchMode('edit');
+    }
+
+    function deleteCurrentTab() {
+      if (tabs.length <= 1) { alert('Cần giữ lại ít nhất 1 Tab!'); return; }
+      const tab = getActiveTab();
+      if (confirm('Xóa tab "' + tab.name + '"?')) {
+        delete userValues[activeTabId];
+        delete tabPresets[activeTabId];
+        saveDrafts();
+        savePresetsStorage();
+        tabs = tabs.filter(t => t.id !== activeTabId);
+        activeTabId = tabs.at(0).id;
+        saveToStorage();
+        renderSidebar();
+        switchMode('use');
+        loadActiveTab();
+      }
+    }
+
+    function getActiveTab() {
+      return tabs.find(t => t.id === activeTabId) || tabs.at(0);
+    }
+
+    function switchMode(mode) {
+      document.getElementById('btnModeUse').classList.toggle('active', mode === 'use');
+      document.getElementById('btnModeEdit').classList.toggle('active', mode === 'edit');
+      document.getElementById('useWorkspace').style.display = mode === 'use' ? 'flex' : 'none';
+      document.getElementById('editWorkspace').style.display = mode === 'edit' ? 'flex' : 'none';
+      if (mode === 'edit') {
+        const tab = getActiveTab();
+        document.getElementById('editTabName').value = tab.name;
+        document.getElementById('editMasterTemplate').value = tab.template;
+      } else {
+        loadActiveTab();
+      }
+    }
+
+    function saveTabConfig() {
+      const tab = getActiveTab();
+      const newName = document.getElementById('editTabName').value.trim();
+      if (!newName) { alert('Vui lòng nhập tên Tab!'); return; }
+      tab.name = newName;
+      tab.template = document.getElementById('editMasterTemplate').value;
+      saveToStorage();
+      renderSidebar();
+      switchMode('use');
+      showToast('✅ Đã lưu cấu hình Tab!');
+    }
+    function parseTemplateFields(template) {
+      const lines = template.split('\n');
+      const fields = new Array();
+      const openBracket = String.fromCharCode(91);
+      const closeBracket = String.fromCharCode(93);
+
+      let inputHeaderIdx = -1;
+      for (let i = lines.length - 1; i >= 0; i--) {
+        const trimmed = lines.at(i).trim();
+        const upperLine = trimmed.toUpperCase();
+        if (upperLine.includes('INPUT') && !trimmed.includes(':') && i < lines.length - 1) {
+          const isHeader = trimmed.startsWith('#') || trimmed.startsWith(openBracket) || upperLine === 'INPUT' || upperLine === 'INPUT:';
+          if (isHeader) {
+            inputHeaderIdx = i;
+            break;
+          }
+        }
+      }
+
+      if (inputHeaderIdx === -1) return fields;
+
+      for (let lineIdx = inputHeaderIdx + 1; lineIdx < lines.length; lineIdx++) {
+        const line = lines.at(lineIdx);
+        const trimmed = line.trim();
+        const upperLine = trimmed.toUpperCase();
+        if (!trimmed || upperLine === openBracket + 'INPUT CỦA TÔI' + closeBracket || trimmed.startsWith('```')) continue;
+
+        const isNextSectionBracket = trimmed.startsWith(openBracket) && trimmed.endsWith(closeBracket) && !trimmed.includes(':') && trimmed === upperLine;
+        if (((trimmed.startsWith('## ') || trimmed.startsWith('# ')) && !upperLine.includes('INPUT')) || isNextSectionBracket) {
+          break;
+        }
+
+        const bStart = line.indexOf(openBracket);
+        const bEnd = line.lastIndexOf(closeBracket);
+
+        if (bStart > 0 && bEnd > bStart) {
+          const before = line.slice(0, bStart).trim();
+          const bracketContent = line.slice(bStart + 1, bEnd).trim();
+          const colonIdx = before.lastIndexOf(':');
+          let prefix = '';
+          let rawLabel = before;
+
+          if (colonIdx !== -1) {
+            const leftPart = before.slice(0, colonIdx);
+            const matchP = leftPart.match(/^(\s*[-+*•\d.]+\s*)(.*)\$/);
+            if (matchP) { prefix = matchP.at(1); rawLabel = matchP.at(2).replace(/\*/g, '').trim(); }
+            else { rawLabel = leftPart.replace(/\*/g, '').trim(); }
+          } else {
+            rawLabel = before.replace(/^[-+*•\d.\s*]+/, '').trim();
+          }
+
+          if (rawLabel && !rawLabel.includes('→')) {
+            const cleanContent = bracketContent.replace(/^ví dụ\s*:\s*/i, '');
+            const options = cleanContent.split('/').map(s => s.trim()).filter(Boolean);
+            const hasSuggestions = options.length >= 2 && options.length <= 10 && !cleanContent.toLowerCase().includes('dán');
+            fields.push({ key: 'line_' + lineIdx, mode: 'inline', lineIdx, prefix, label: rawLabel, placeholder: bracketContent, hasSuggestions, options });
+          }
+        } else if (bStart > 0 && bEnd === -1 && lineIdx + 1 < lines.length) {
+          let merged = line;
+          let endLine = lineIdx;
+          while (endLine + 1 < lines.length && !merged.includes(closeBracket)) {
+            endLine++;
+            merged += ' ' + lines.at(endLine).trim();
+          }
+          const mStart = merged.indexOf(openBracket);
+          const mEnd = merged.lastIndexOf(closeBracket);
+          if (mStart > 0 && mEnd > mStart) {
+            const before = merged.slice(0, mStart).trim();
+            const bracketContent = merged.slice(mStart + 1, mEnd).trim();
+            const colonIdx = before.lastIndexOf(':');
+            let prefix = '';
+            let rawLabel = before;
+            if (colonIdx !== -1) {
+              const leftPart = before.slice(0, colonIdx);
+              const matchP = leftPart.match(/^(\s*[-+*•\d.]+\s*)(.*)\$/);
+              if (matchP) { prefix = matchP.at(1); rawLabel = matchP.at(2).replace(/\*/g, '').trim(); }
+              else { rawLabel = leftPart.replace(/\*/g, '').trim(); }
+            }
+            const cleanContent = bracketContent.replace(/^ví dụ\s*:\s*/i, '');
+            const options = cleanContent.split('/').map(s => s.trim()).filter(Boolean);
+            const hasSuggestions = options.length >= 2 && options.length <= 10 && !cleanContent.toLowerCase().includes('dán');
+            fields.push({ key: 'multi_' + lineIdx, mode: 'multiline', startIdx: lineIdx, endIdx: endLine, prefix, label: rawLabel, placeholder: bracketContent, hasSuggestions, options });
+            lineIdx = endLine;
+          }
+        } else if (trimmed.endsWith(':') || trimmed.endsWith(':**') || trimmed.startsWith('###')) {
+          let nextIdx = lineIdx + 1;
+          while (nextIdx < lines.length && (!lines.at(nextIdx).trim() || lines.at(nextIdx).trim().startsWith('```'))) nextIdx++;
+
+          const cleanHeading = trimmed.replace(/\*/g, '');
+          const matchBullet = trimmed.match(/^(\s*[-+*•\d.]+\s*)(.+?):?\**\s*$/);
+          const prefix = matchBullet ? matchBullet.at(1) : '- ';
+          const rawLabel = matchBullet ? matchBullet.at(2).replace(/\*/g, '').trim() : cleanHeading.replace(/^[#\-+*•\s]+/, '').replace(/:$/, '').trim();
+
+          if (nextIdx < lines.length) {
+            const nextLine = lines.at(nextIdx).trim();
+            if (nextLine.startsWith(openBracket) && nextLine.endsWith(closeBracket)) {
+              const bracketContent = nextLine.slice(1, -1).trim();
+              const cleanContent = bracketContent.replace(/^ví dụ\s*:\s*/i, '');
+              const options = cleanContent.split('/').map(s => s.trim()).filter(Boolean);
+              const hasSuggestions = options.length >= 2 && options.length <= 10 && !cleanContent.toLowerCase().includes('dán');
+              fields.push({ key: 'block_' + lineIdx, mode: 'nextline', lineIdx: nextIdx, label: rawLabel, placeholder: bracketContent, hasSuggestions, options });
+              lineIdx = nextIdx;
+              continue;
+            } else if (trimmed.startsWith('###') && nextLine.startsWith('-')) {
+              let endIdx = nextIdx;
+              let sampleLines = new Array(nextLine);
+              while (endIdx + 1 < lines.length && lines.at(endIdx + 1).trim().startsWith('-')) {
+                endIdx++;
+                sampleLines.push(lines.at(endIdx).trim());
+              }
+              fields.push({ key: 'multi_' + lineIdx, mode: 'multiline', startIdx: nextIdx, endIdx: endIdx, label: rawLabel, placeholder: sampleLines.join('\n'), hasSuggestions: false, options: new Array() });
+              lineIdx = endIdx;
+              continue;
+            }
+          }
+
+          if (matchBullet && rawLabel) {
+            fields.push({ key: 'empty_' + lineIdx, mode: 'inline', lineIdx, prefix, label: rawLabel, placeholder: 'Nhập ' + rawLabel + '...', hasSuggestions: false, options: new Array() });
+          }
+        }
+      }
+
+      fields.forEach(f => {
+        f.label = f.label.replace(/^[-+*•\s]+/, '').trim();
+      });
+
+      return fields;
+    }
+    function renderPresetDropdown() {
+      const select = document.getElementById('presetSelect');
+      if (!select) return;
+      const list = tabPresets[activeTabId] || new Array();
+      select.innerHTML = '<option value="">📁 Chọn bộ thông số mẫu (' + list.length + ' Preset)...</option>';
+      list.forEach(p => {
+        const opt = document.createElement('option');
+        opt.value = p.id;
+        opt.textContent = '⭐ ' + p.name;
+        select.appendChild(opt);
+      });
+    }
+
+    function saveCurrentAsPreset() {
+      const currentVals = userValues[activeTabId] || {};
+      const hasData = Object.values(currentVals).some(v => v && v.trim() !== '');
+      if (!hasData) {
+        alert('Bạn hãy điền ít nhất 1 ô thông tin trước khi lưu thành Preset mẫu!');
+        return;
+      }
+      const presetName = prompt('Đặt tên cho bộ thông số mẫu (Preset) này:');
+      if (!presetName || !presetName.trim()) return;
+
+      if (!tabPresets[activeTabId]) tabPresets[activeTabId] = new Array();
+      tabPresets[activeTabId].push({
+        id: 'preset_' + Date.now(),
+        name: presetName.trim(),
+        values: JSON.parse(JSON.stringify(currentVals))
+      });
+      savePresetsStorage();
+      renderPresetDropdown();
+      showToast('⭐ Đã lưu bộ thông số mẫu "' + presetName.trim() + '"!');
+    }
+
+    function applyPreset() {
+      const select = document.getElementById('presetSelect');
+      const presetId = select.value;
+      if (!presetId) return;
+      const list = tabPresets[activeTabId] || new Array();
+      const found = list.find(p => p.id === presetId);
+      if (found) {
+        userValues[activeTabId] = JSON.parse(JSON.stringify(found.values));
+        saveDrafts();
+        loadActiveTab();
+        document.getElementById('presetSelect').value = presetId;
+        showToast('⚡ Đã nạp bộ thông số "' + found.name + '"!');
+      }
+    }
+
+    function deleteSelectedPreset() {
+      const select = document.getElementById('presetSelect');
+      const presetId = select.value;
+      if (!presetId) {
+        alert('Hãy chọn một Preset trong danh sách bên cạnh trước khi bấm xóa!');
+        return;
+      }
+      const list = tabPresets[activeTabId] || new Array();
+      const found = list.find(p => p.id === presetId);
+      if (found && confirm('Xóa bộ thông số mẫu "' + found.name + '"?')) {
+        tabPresets[activeTabId] = list.filter(p => p.id !== presetId);
+        savePresetsStorage();
+        renderPresetDropdown();
+        showToast('🗑️ Đã xóa Preset!');
+      }
+    }
+
+    function isMusicLibraryTemplate(template) {
+      return /(?:^|\n)\s*Genre\s*:/i.test(template) && !/(?:^|\n)\s*#*\s*INPUT/i.test(template);
+    }
+
+    function parseMusicSongs(template) {
+      const lines = template.split('\n');
+      const songs = [];
+      let currentSong = null;
+      let lastNonEmptyLine = '';
+      const validKeys = ['Genre', 'Mood', 'Instruments', 'Voice', 'Tempo/Key'];
+
+      for (let i = 0; i < lines.length; i++) {
+        const trimmed = lines[i].trim();
+        if (!trimmed) continue;
+
+        const matchedKey = validKeys.find(k => trimmed.toLowerCase().startsWith(k.toLowerCase() + ':'));
+        if (matchedKey) {
+          if (matchedKey === 'Genre') {
+            if (currentSong && Object.keys(currentSong.fields).length > 0) {
+              songs.push(currentSong);
+            }
+            const cleanTitle = (lastNonEmptyLine || ('Bài nhạc #' + (songs.length + 1))).replace(/:$/, '').trim();
+            currentSong = { title: cleanTitle, fields: {} };
+          }
+          if (currentSong) {
+            const val = trimmed.slice(matchedKey.length + 1).trim();
+            currentSong.fields[matchedKey] = val;
+          }
+        } else {
+          lastNonEmptyLine = trimmed;
+        }
+      }
+      if (currentSong && Object.keys(currentSong.fields).length > 0) {
+        songs.push(currentSong);
+      }
+      return songs;
+    }
+
+    function copyMusicSnippet(text, labelName) {
+      navigator.clipboard.writeText(text).then(() => {
+        showToast('✅ Đã copy ' + labelName + '!');
+      });
+    }
+
+    function updateMusicListDisplay() {
+      const q = (document.getElementById('musicSearchInput')?.value || '').toLowerCase().trim();
+      const sortMode = document.getElementById('musicSortSelect')?.value || 'default';
+      const listWrap = document.getElementById('musicCardsContainer');
+      if (!listWrap) return;
+
+      const cards = Array.from(listWrap.querySelectorAll('.music-card'));
+
+      cards.sort((a, b) => {
+        if (sortMode === 'default') {
+          return Number(a.dataset.origIdx) - Number(b.dataset.origIdx);
+        }
+        const isDesc = sortMode.endsWith('_desc');
+        const key = sortMode.replace(/_(asc|desc)$/, '');
+        const valA = (a.dataset[key] || '').toLowerCase();
+        const valB = (b.dataset[key] || '').toLowerCase();
+
+        if (!valA && valB) return 1;
+        if (valA && !valB) return -1;
+
+        const cmp = valA.localeCompare(valB, 'vi', { numeric: true });
+        return isDesc ? -cmp : cmp;
+      });
+
+      let visibleCount = 0;
+      cards.forEach(card => {
+        const content = card.dataset.search || '';
+        const isMatch = !q || content.includes(q);
+        card.style.display = isMatch ? 'flex' : 'none';
+        if (isMatch) visibleCount++;
+        listWrap.appendChild(card);
+      });
+
+      const badge = document.getElementById('fieldCountBadge');
+      if (badge) {
+        badge.textContent = q ? (visibleCount + '/' + cards.length + ' bài') : (cards.length + ' bài mẫu');
+      }
+    }
+    function loadActiveTab() {
+      const tab = getActiveTab();
+      if (!tab) return;
+      document.getElementById('activeTabTitle').textContent = tab.name;
+
+      const container = document.getElementById('dynamicFieldsContainer');
+      const presetBar = document.querySelector('.preset-bar');
+      const actionBar = document.querySelector('.action-bar');
+      const formTitle = document.querySelector('.panel-form .panel-header h2');
+      container.innerHTML = '';
+
+      if (isMusicLibraryTemplate(tab.template)) {
+        if (presetBar) presetBar.style.display = 'none';
+        if (actionBar) actionBar.style.display = 'none';
+        if (formTitle) formTitle.textContent = '🎵 Thư viện Thể loại nhạc mẫu';
+
+        const songs = parseMusicSongs(tab.template);
+        document.getElementById('fieldCountBadge').textContent = songs.length + ' bài mẫu';
+
+        const toolbar = document.createElement('div');
+        toolbar.className = 'music-toolbar';
+
+        const searchInput = document.createElement('input');
+        searchInput.type = 'text';
+        searchInput.id = 'musicSearchInput';
+        searchInput.className = 'music-search-bar';
+        searchInput.placeholder = '🔍 Tìm tên bài, Genre, Mood, nhạc cụ, BPM...';
+        searchInput.oninput = updateMusicListDisplay;
+
+        const sortSelect = document.createElement('select');
+        sortSelect.id = 'musicSortSelect';
+        sortSelect.className = 'music-sort-select';
+        sortSelect.innerHTML =
+          '<option value="default">🔃 Thứ tự gốc</option>' +
+          '<option value="title_asc">🔤 Tên bài (A → Z)</option>' +
+          '<option value="title_desc">🔤 Tên bài (Z → A)</option>' +
+          '<option value="genre_asc">🎸 Thể loại (Genre A → Z)</option>' +
+          '<option value="mood_asc">🎭 Tâm trạng (Mood A → Z)</option>' +
+          '<option value="instruments_asc">🎹 Nhạc cụ (Instruments)</option>' +
+          '<option value="voice_asc">🎤 Giọng hát (Voice)</option>' +
+          '<option value="tempokey_asc">⏱️ Nhịp / Tông (Tempo/Key)</option>';
+        sortSelect.onchange = updateMusicListDisplay;
+
+        toolbar.appendChild(searchInput);
+        toolbar.appendChild(sortSelect);
+        container.appendChild(toolbar);
+
+        const listWrap = document.createElement('div');
+        listWrap.id = 'musicCardsContainer';
+        listWrap.style.cssText = 'display:flex; flex-direction:column; gap:14px;';
+
+        const fieldOrder = ['Genre', 'Mood', 'Instruments', 'Voice', 'Tempo/Key'];
+
+        songs.forEach((song, idx) => {
+          const card = document.createElement('div');
+          card.className = 'music-card';
+
+          const combinedValues = fieldOrder.map(k => song.fields[k]).filter(Boolean);
+          const combinedText = combinedValues.join(', ');
+
+          card.dataset.origIdx = idx;
+          card.dataset.title = song.title;
+          card.dataset.genre = song.fields['Genre'] || '';
+          card.dataset.mood = song.fields['Mood'] || '';
+          card.dataset.instruments = song.fields['Instruments'] || '';
+          card.dataset.voice = song.fields['Voice'] || '';
+          card.dataset.tempokey = song.fields['Tempo/Key'] || '';
+          card.dataset.search = (song.title + ' ' + combinedText).toLowerCase();
+
+          const header = document.createElement('div');
+          header.className = 'music-card-header';
+
+          const titleEl = document.createElement('div');
+          titleEl.className = 'music-title';
+          titleEl.textContent = '🎶 ' + song.title;
+
+          const copyAllBtn = document.createElement('button');
+          copyAllBtn.type = 'button';
+          copyAllBtn.className = 'btn-copy-all';
+          copyAllBtn.textContent = '📋 Copy Gộp Tất Cả';
+          copyAllBtn.onclick = () => copyMusicSnippet(combinedText, 'toàn bộ thông số "' + song.title + '"');
+
+          header.appendChild(titleEl);
+          header.appendChild(copyAllBtn);
+          card.appendChild(header);
+
+          const combinedBox = document.createElement('div');
+          combinedBox.className = 'music-combined-box';
+          combinedBox.innerHTML = '<b>Prompt gộp:</b> ' + combinedText;
+          card.appendChild(combinedBox);
+
+          fieldOrder.forEach(key => {
+            const val = song.fields[key];
+            if (!val) return;
+
+            const row = document.createElement('div');
+            row.className = 'music-field-row';
+
+            const textWrap = document.createElement('div');
+            textWrap.className = 'music-field-text';
+            textWrap.innerHTML = '<span class="music-field-label">' + key + ':</span> ' + val;
+
+            const copyBtn = document.createElement('button');
+            copyBtn.type = 'button';
+            copyBtn.className = 'btn-copy-mini';
+            copyBtn.textContent = 'Copy';
+            copyBtn.onclick = () => copyMusicSnippet(val, key + ' (' + song.title + ')');
+
+            row.appendChild(textWrap);
+            row.appendChild(copyBtn);
+            card.appendChild(row);
+          });
+
+          listWrap.appendChild(card);
+        });
+
+        container.appendChild(listWrap);
+        updatePreview(false);
+        return;
+      }
+
+      if (presetBar) presetBar.style.display = 'flex';
+      if (actionBar) actionBar.style.display = 'flex';
+      if (formTitle) formTitle.textContent = '📝 Nhập dữ liệu đầu vào (Tự động lưu nháp)';
+
+      renderPresetDropdown();
+      if (!userValues[tab.id]) userValues[tab.id] = {};
+
+      const fields = parseTemplateFields(tab.template);
+      document.getElementById('fieldCountBadge').textContent = fields.length + ' ô nhập';
+
+      if (fields.length === 0) {
+        container.innerHTML = '<div class="field-hint">Chưa tìm thấy mục INPUT ở cuối Master Prompt. Hãy đảm bảo phần cuối có tiêu đề chứa chữ <b>INPUT</b> (ví dụ: <code># INPUT</code>).</div>';
+      } else {
+        fields.forEach(field => {
+          const group = document.createElement('div');
+          group.className = 'field-group';
+          const label = document.createElement('label');
+          label.textContent = field.label;
+          group.appendChild(label);
+          const savedVal = userValues[tab.id][field.key] || '';
+
+          if (field.hasSuggestions) {
+            const wrap = document.createElement('div');
+            wrap.className = 'combo-wrap';
+
+            const input = document.createElement('input');
+            input.type = 'text';
+            input.placeholder = 'Bấm chọn gợi ý hoặc tự nhập: ' + field.placeholder;
+            input.value = savedVal;
+
+            const menu = document.createElement('div');
+            menu.className = 'combo-menu';
+
+            field.options.forEach(optText => {
+              const item = document.createElement('div');
+              item.className = 'combo-item';
+              item.textContent = optText;
+              item.onclick = () => {
+                input.value = optText;
+                userValues[tab.id][field.key] = optText;
+                saveDrafts();
+                menu.classList.remove('open');
+                updatePreview(true);
+              };
+              menu.appendChild(item);
+            });
+
+            const arrow = document.createElement('button');
+            arrow.type = 'button';
+            arrow.className = 'combo-arrow';
+            arrow.textContent = '▼';
+            arrow.title = 'Xem danh sách gợi ý';
+            arrow.onclick = (e) => {
+              e.stopPropagation();
+              const isOpen = menu.classList.contains('open');
+              document.querySelectorAll('.combo-menu.open').forEach(m => m.classList.remove('open'));
+              if (!isOpen) menu.classList.add('open');
+            };
+
+            input.onfocus = () => {
+              document.querySelectorAll('.combo-menu.open').forEach(m => m.classList.remove('open'));
+              menu.classList.add('open');
+            };
+
+            input.oninput = (e) => {
+              userValues[tab.id][field.key] = e.target.value;
+              saveDrafts();
+              updatePreview(true);
+            };
+
+            wrap.appendChild(input);
+            wrap.appendChild(arrow);
+            wrap.appendChild(menu);
+            group.appendChild(wrap);
+          } else {
+            const low = field.label.toLowerCase();
+            const isLong = field.mode !== 'inline' || low.includes('nội dung') || low.includes('lời') || low.includes('lyrics') || low.includes('kịch bản') || low.includes('mô tả') || low.includes('kinh') || field.placeholder.toLowerCase().includes('dán');
+            const el = document.createElement(isLong ? 'textarea' : 'input');
+            if (!isLong) el.type = 'text';
+            el.placeholder = field.placeholder;
+            el.value = savedVal;
+            el.oninput = (e) => {
+              userValues[tab.id][field.key] = e.target.value;
+              saveDrafts();
+              updatePreview(true);
+            };
+            group.appendChild(el);
+          }
+          container.appendChild(group);
+        });
+      }
+      updatePreview(false);
+    }
+
+    function buildFinalPrompt() {
+      const tab = getActiveTab();
+      const lines = tab.template.split('\n');
+      const fields = parseTemplateFields(tab.template);
+      const tabVals = userValues[tab.id] || {};
+
+      for (let i = fields.length - 1; i >= 0; i--) {
+        const field = fields.at(i);
+        const val = (tabVals[field.key] || '').trim();
+        if (val) {
+          if (field.mode === 'inline') {
+            lines[field.lineIdx] = (field.prefix || '- ') + '**' + field.label + ':** ' + val;
+          } else if (field.mode === 'nextline') {
+            lines[field.lineIdx] = val;
+          } else if (field.mode === 'multiline') {
+            const replacement = field.prefix ? (field.prefix + '**' + field.label + ':** ' + val) : val;
+            lines.splice(field.startIdx, field.endIdx - field.startIdx + 1, replacement);
+          }
+        }
+      }
+      return lines.join('\n');
+    }
+
+    function updatePreview(autoScroll) {
+      const box = document.getElementById('finalPreview');
+      const text = buildFinalPrompt();
+      box.textContent = text;
+
+      const words = text.trim() ? text.trim().split(/\s+/).length : 0;
+      const chars = text.length;
+      document.getElementById('wordCountBadge').textContent = words.toLocaleString() + ' từ • ' + chars.toLocaleString() + ' ký tự';
+
+      if (autoScroll) {
+        box.scrollTop = box.scrollHeight;
+      }
+    }
+
+    function clearInputs() {
+      userValues[getActiveTab().id] = {};
+      saveDrafts();
+      loadActiveTab();
+      showToast('🧹 Đã làm mới các ô nhập liệu!');
+    }
+
+    function copyFinalPrompt() {
+      const text = buildFinalPrompt();
+      navigator.clipboard.writeText(text).then(() => {
+        showToast('✅ Đã copy lệnh hoàn chỉnh! Sang ChatGPT/AI và bấm Ctrl + V');
+      });
+    }
+
+    function showToast(msg) {
+      const toast = document.getElementById('toast');
+      toast.textContent = msg;
+      toast.classList.add('show');
+      setTimeout(() => toast.classList.remove('show'), 3000);
+    }
+
+    function exportData() {
+      const payload = { version: 2, tabs: tabs, presets: tabPresets };
+      const blob = new Blob([JSON.stringify(payload, null, 2)], { type: 'application/json' });
+      const url = URL.createObjectURL(blob);
+      const a = document.createElement('a');
+      a.href = url;
+      a.download = 'Backup_PromptStudio_' + new Date().toISOString().slice(0,10) + '.json';
+      a.click();
+      URL.revokeObjectURL(url);
+      showToast('💾 Đã tải xuống file sao lưu (kèm toàn bộ Preset)!');
+    }
+
+    function importData(event) {
+      const file = event.target.files.item(0);
+      if (!file) return;
+      const reader = new FileReader();
+      reader.onload = (e) => {
+        try {
+          const imported = JSON.parse(e.target.result);
+          if (Array.isArray(imported) && imported.length > 0) {
+            tabs = imported;
+          } else if (imported && Array.isArray(imported.tabs) && imported.tabs.length > 0) {
+            tabs = imported.tabs;
+            if (imported.presets) {
+              tabPresets = imported.presets;
+              savePresetsStorage();
+            }
+          } else {
+            alert('File không hợp lệ!');
+            return;
+          }
+          activeTabId = tabs.at(0).id;
+          saveToStorage();
+          renderSidebar();
+          loadActiveTab();
+          showToast('📂 Đã khôi phục dữ liệu thành công!');
+        } catch (err) { alert('Lỗi đọc file sao lưu!'); }
+      };
+      reader.readAsText(file);
+      event.target.value = '';
+    }
+
+    init();
+  </script>
+</body>
+</html>
