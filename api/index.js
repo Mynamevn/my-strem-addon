@@ -28873,6 +28873,11 @@ const ANIMEHAY_BOOTSTRAP_DOMAINS = [
     "https://animehay21.site"
 ];
 
+const ANIMEHAY_DOMAIN_CACHE_TTL =
+    5 * 60 * 1000;
+
+let animeHayDomainResolvedAt = 0;
+
 let animeHayActiveDomain = null;
 let animeHayDirectoryActiveDomain = null;
 
@@ -29279,10 +29284,13 @@ async function animeHayResolveActiveDomain(
             ) {
 
                 animeHayDirectoryActiveDomain =
-                    finalOrigin;
+    finalOrigin;
 
-                animeHayActiveDomain =
-                    finalOrigin;
+animeHayActiveDomain =
+    finalOrigin;
+
+animeHayDomainResolvedAt =
+    Date.now();
 
 
                 console.log(
@@ -29565,7 +29573,10 @@ if (
                     new URL(finalUrl).origin;
 
                 animeHayActiveDomain = activeOrigin;
-                animeHayDirectoryActiveDomain = activeOrigin;
+animeHayDirectoryActiveDomain = activeOrigin;
+
+animeHayDomainResolvedAt =
+    Date.now();
 
                 console.log(
                     "[ANIMEHAY] HANDOFF SUCCESS:",
@@ -33420,24 +33431,58 @@ async function fetchAnimeHay(
         // -----------------------------------------------------
         // 1. Xác định domain AnimeHay đang hoạt động
         // -----------------------------------------------------
-        let domain =
-            animeHayActiveDomain ||
-            animeHayDirectoryActiveDomain ||
-            "";
+        // Nếu cache domain đã hết hạn,
+// xóa domain cũ để dò lại từ trang chính thức.
 
-        if (!domain) {
-            try {
-                const domains = await animeHayDiscoverDirectoryDomains();
-                domain = await animeHayResolveActiveDomain(
-                    Array.isArray(domains) ? domains : []
-                );
-            } catch (error) {
-                console.log(
-                    "[ANIMEHAY] DOMAIN DISCOVERY ERROR:",
-                    error?.message || error
-                );
-            }
-        }
+if (
+    animeHayDomainResolvedAt &&
+    Date.now() - animeHayDomainResolvedAt >=
+        ANIMEHAY_DOMAIN_CACHE_TTL
+) {
+
+    animeHayActiveDomain = null;
+
+    animeHayDirectoryActiveDomain = null;
+
+    animeHayDomainResolvedAt = 0;
+
+    console.log(
+        "[ANIMEHAY] DOMAIN CACHE EXPIRED"
+    );
+}
+
+
+let domain =
+    animeHayActiveDomain ||
+    animeHayDirectoryActiveDomain ||
+    "";
+
+
+if (!domain) {
+
+    try {
+
+        const domains =
+            await animeHayDiscoverDirectoryDomains();
+
+        domain =
+            await animeHayResolveActiveDomain(
+                Array.isArray(domains)
+                    ? domains
+                    : []
+            );
+
+        animeHayDomainResolvedAt =
+            Date.now();
+
+    } catch (error) {
+
+        console.log(
+            "[ANIMEHAY] DOMAIN DISCOVERY ERROR:",
+            error?.message || error
+        );
+    }
+}
 
         domain = String(
             domain ||
@@ -52193,13 +52238,21 @@ if (!hasAnimeHayStream && animeProvidersEnabled) {
         externalUrl:
     (
         animeHayActiveDomain ||
-        animeHayDirectoryActiveDomain ||
-        ANIMEHAY_BOOTSTRAP_DOMAINS[0]
-    ) +
-    "/tim-kiem?keyword=" +
-    encodeURIComponent(
-        animeHayFallbackTitle
+        animeHayDirectoryActiveDomain
     )
+        ? (
+            (
+                animeHayActiveDomain ||
+                animeHayDirectoryActiveDomain
+            ) +
+            "/tim-kiem?keyword=" +
+            encodeURIComponent(
+                animeHayFallbackTitle
+            )
+        )
+        : (
+            ANIMEHAY_DIRECTORY + "/"
+        )
     });
 
     console.info(
