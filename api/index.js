@@ -60578,7 +60578,9 @@ function isPltByteTransformUrl(value) {
             host.endsWith(".ibyteimg.com");
 
         const isTikTokCdn =
-            host.includes("tiktokcdn.");
+    host.includes("tiktokcdn.") &&
+    !/ad-site/i.test(host) &&
+    !/\.image$/i.test(parsed.pathname);
 
         const isTickTokCdn =
             host === "cdn-ticktok.com" ||
