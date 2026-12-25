@@ -60672,17 +60672,8 @@ app.head(
             .end();
     }
 );
-
-const isFbcdmHost =
-    /^(?:www\.)?fbcdm\.net$/i.test(hostname);
-
-const isMotchillS2Host =
-    /^(?:www\.)?motchill\d+\.com$/i.test(hostname) &&
-    /^\/pmm2(?:\/|$)/i.test(targetUrl.pathname);
-
-const isTryCloudflareSoraHost =
-    /(?:^|\.)trycloudflare\.com$/i.test(hostname) &&
-    /^\/sora(?:\/|$)/i.test(targetUrl.pathname);
+app.get(
+    "/phimlongtieng/hls",
     async (req, res) => {
 
         try {
@@ -60742,6 +60733,14 @@ const isRophimHost =
 
 const isFbcdmHost =
     /^(?:www\.)?fbcdm\.net$/i.test(hostname);
+
+const isMotchillS2Host =
+    /^(?:www\.)?motchill\d+\.com$/i.test(hostname) &&
+    /^\/pmm2(?:\/|$)/i.test(targetUrl.pathname);
+
+const isTryCloudflareSoraHost =
+    /(?:^|\.)trycloudflare\.com$/i.test(hostname) &&
+    /^\/sora(?:\/|$)/i.test(targetUrl.pathname);
 
 const isCloudbetaHost =
     /^api\.cloudbeta\.win$/i.test(hostname);
