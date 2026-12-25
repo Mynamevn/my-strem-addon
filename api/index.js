@@ -39312,6 +39312,62 @@ title:
 
     }
 
+// ============================================================
+// PLT SERVER CLASSIFIER
+// Phân loại theo URL thực tế, không theo thứ tự player.
+// ============================================================
+
+function pltDetectServer(
+    value,
+    fallback = "Direct"
+) {
+    try {
+        const parsed = new URL(
+            String(value || "").trim()
+        );
+
+        const host =
+            parsed.hostname.toLowerCase();
+
+        const path =
+            parsed.pathname.toLowerCase();
+
+        // S1: Rophim direct M3U8.
+        if (
+            host === "player.rophim12.com" &&
+            path.startsWith("/file/play/")
+        ) {
+            return "S1";
+        }
+
+        // S2: Motchill PMM2.
+        if (
+            host === "www.motchill59.com" &&
+            path.startsWith("/pmm2/")
+        ) {
+            return "S2";
+        }
+
+        // HY3: Cloudflare Sora.
+        if (
+            /^[a-z0-9-]+\.trycloudflare\.com$/i.test(host) &&
+            path.startsWith("/sora/")
+        ) {
+            return "HY3";
+        }
+
+        // Trang trung gian, không phải stream trực tiếp.
+        if (
+            host === "abyss.rophim12.com"
+        ) {
+            return "HY3-ABYSS";
+        }
+
+    } catch (_) {}
+
+    return fallback;
+}
+
     // ============================================================
     // 8. PLAY2
     // ============================================================
@@ -39406,12 +39462,22 @@ title:
                     )
                 ) {
 
-                    addStream(
-                        decoded,
-                        `${labelPrefix} - Direct`,
-                        baseUrl,
-                        labelPrefix
-                    );
+                    const serverKey =
+    pltDetectServer(
+        decoded,
+        labelPrefix
+    );
+
+if (
+    serverKey !== "HY3-ABYSS"
+) {
+    addStream(
+        decoded,
+        `${labelPrefix} - ${serverKey} Direct`,
+        baseUrl,
+        serverKey
+    );
+}
 
                 }
 
@@ -39519,25 +39585,11 @@ if (
             of found
         ) {
 
-            let detectedServer = label;
-
-try {
-    const parsed = new URL(url);
-
-    if (
-        parsed.hostname === "www.motchill59.com" &&
-        parsed.pathname.startsWith("/pmm2/")
-    ) {
-        detectedServer = "S2";
-    } else if (
-        /^[a-z0-9-]+\.trycloudflare\.com$/i.test(
-            parsed.hostname
-        ) &&
-        parsed.pathname.startsWith("/sora/")
-    ) {
-        detectedServer = "HY3";
-    }
-} catch (_) {}
+const detectedServer =
+    pltDetectServer(
+        url,
+        label
+    );
 
 addStream(
     url,
@@ -39651,13 +39703,22 @@ addStream(
                             )
                         ) {
 
-                            addStream(
-    decoded,
-    "VB - S1 Direct M3U8",
-    baseUrl,
-    "S1"
-);
+                            const serverKey =
+    pltDetectServer(
+        decoded,
+        "VB"
+    );
 
+if (
+    serverKey !== "HY3-ABYSS"
+) {
+    addStream(
+        decoded,
+        `VB - ${serverKey} Direct M3U8`,
+        baseUrl,
+        serverKey
+    );
+}
                         }
 
                     }
@@ -39692,115 +39753,128 @@ addStream(
     // ============================================================
 
     function extractDataUrls(
-        html,
-        baseUrl
+    html,
+    baseUrl
+) {
+    const urls = [];
+    const seen = new Set();
+
+    const regex =
+        /\bdata-url\s*=\s*(['"])(.*?)\1/gi;
+
+    let match;
+
+    while (
+        (match = regex.exec(String(html || ""))) !== null
     ) {
+        const raw = decodeHtml(
+            match[2]
+        ).trim();
 
-        const urls = [];
-
-        const regex =
-            /\bdata-url\s*=\s*(['"])(.*?)\1/gi;
-
-        let m;
-
-        while (
-            (m = regex.exec(html)) !== null
-        ) {
-
-            const raw =
-                decodeHtml(
-                    m[2]
-                ).trim();
-
-            if (
-                !urls.includes(raw)
-            ) {
-
-                urls.push(
-                    raw
-                );
-
-            }
-
-        }
-
-        console.log(
-            "[PHIMLONGTIENG] data-url:",
-            urls
+        const absoluteUrl = absUrl(
+            raw,
+            baseUrl
         );
 
-        for (
-            const raw
-            of urls
+        if (
+            !absoluteUrl ||
+            seen.has(absoluteUrl)
         ) {
+            continue;
+        }
 
-            const url =
-                absUrl(
-                    raw,
-                    baseUrl
+        seen.add(absoluteUrl);
+        urls.push(absoluteUrl);
+    }
+
+    console.log(
+        "[PHIMLONGTIENG] DATA URL CANDIDATES:",
+        urls
+    );
+
+    for (const url of urls) {
+        try {
+            const parsed = new URL(url);
+
+            // URL player có hash: giải mã để phân loại
+            // đúng S1 / S2 / HY3.
+            if (
+                /\/play(?:2|5)\.php$/i.test(
+                    parsed.pathname
+                )
+            ) {
+                const hash =
+                    parsed.searchParams.get("hash");
+
+                if (!hash) {
+                    continue;
+                }
+
+                const decoded =
+                    decodeBase64Url(hash);
+
+                const serverKey =
+                    pltDetectServer(
+                        decoded,
+                        "Direct"
+                    );
+
+                console.log(
+                    "[PHIMLONGTIENG] DATA URL DECODED:",
+                    {
+                        player: url,
+                        decoded,
+                        server: serverKey
+                    }
                 );
 
-            if (!url) {
+                if (
+                    decoded &&
+                    /^https?:\/\//i.test(decoded) &&
+                    serverKey !== "HY3-ABYSS"
+                ) {
+                    addStream(
+                        decoded,
+                        `DATA URL - ${serverKey}`,
+                        baseUrl,
+                        serverKey
+                    );
+                }
+
                 continue;
             }
 
-            try {
+            // M3U8 trực tiếp trong data-url.
+            const serverKey =
+                pltDetectServer(url, "");
 
-                const parsed =
-                    new URL(
-                        url
-                    );
+            if (
+                serverKey === "S1" ||
+                serverKey === "S2" ||
+                serverKey === "HY3"
+            ) {
+                addStream(
+                    url,
+                    `DATA URL - ${serverKey}`,
+                    baseUrl,
+                    serverKey
+                );
+            }
 
-                if (
-                    parsed.pathname
-                        .toLowerCase()
-                        .includes(
-                            "/play2.php"
-                        )
-                ) {
+            // Abyss được giữ nguyên trong urls để
+            // extractAbyssSoraStreams() xử lý tiếp.
 
-                    const hash =
-                        parsed.searchParams.get(
-                            "hash"
-                        );
-
-                    if (hash) {
-
-                        const decoded =
-                            decodeBase64Url(
-                                hash
-                            );
-
-                        console.log(
-                            "[PHIMLONGTIENG] data-url decoded:",
-                            decoded
-                        );
-
-                        if (
-                            decoded &&
-                            /^https?:\/\//i.test(
-                                decoded
-                            )
-                        ) {
-
-                            addStream(
-                                decoded,
-                                "Server - Direct M3U8",
-                                baseUrl,
-                                "S2"
-                            );
-
-                        }
-
-                    }
-                            return urls;
-                }
-
-            } catch (_) {}
-
+        } catch (error) {
+            console.log(
+                "[PHIMLONGTIENG] DATA URL PARSE ERROR:",
+                error?.message || error
+            );
         }
-
     }
+
+    // Quan trọng: trả về toàn bộ URL, kể cả Abyss.
+    return urls;
+}
 
 // ============================================================
 // PLT HY3 - ABYSS RESOLVER
