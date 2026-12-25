@@ -28867,8 +28867,10 @@ const ANIMEHAY_DIRECTORY =
     "https://animehay.tv";
 
 const ANIMEHAY_BOOTSTRAP_DOMAINS = [
-    "https://animehay13.site",
-    "https://animehay14.site"
+    "https://animehay18.site",
+    "https://animehay19.site",
+    "https://animehay20.site",
+    "https://animehay21.site"
 ];
 
 let animeHayActiveDomain = null;
@@ -31987,8 +31989,10 @@ async function animeHayLoadLinks(
                             "Chrome/156.0.0.0 Safari/537.36",
 
                         "Referer":
-                            referer ||
-                            "https://animehay.tv/"
+    referer ||
+    (
+        new URL(episodeUrl).origin + "/"
+    )
                     }
                 }
             );
@@ -39959,10 +39963,9 @@ title:
     // ============================================================
     // 13. SEARCH
     // ============================================================
-
-    
+  
     let directUrl =
-        "https://phimlongtieng.link";
+    "https://www.baprang3.com";
 
     try {
 
@@ -52188,9 +52191,9 @@ const externalStreams = [
             movieName,
 
         externalUrl:
-            "https://phimlongtieng.link/search/" +
-            toSlug(movieName) +
-            "/"
+    "https://www.baprang3.com/search/" +
+    toSlug(movieName) +
+    "/"
     },
 
     // -------------------------------------------------
