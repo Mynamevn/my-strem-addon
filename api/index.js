@@ -28871,19 +28871,9 @@ const ANIMEHAY_BOOTSTRAP_DOMAINS = [
     "https://animehay14.site"
 ];
 
-// ============================================================
-// DOMAIN DISCOVERY CACHE
-// ============================================================
-
-const ANIMEHAY_DOMAIN_CACHE_TTL =
-    5 * 60 * 1000;
-
-let animeHayDomainListCache = [];
-let animeHayDomainListCacheAt = 0;
-
 let animeHayActiveDomain = null;
 let animeHayDirectoryActiveDomain = null;
-let animeHayActiveDomainAt = 0;
+
 
 // ============================================================
 // [PRV-ANIMEHAY.01] [PROVIDERS: ANIMEHAY] TEXT NORMALIZATION
@@ -29021,182 +29011,24 @@ function animeHayBuildTitleVariants(movieName = "") {
     return variants;
 }
 
+
 // ============================================================
 // [PRV-ANIMEHAY.05] [PROVIDERS: ANIMEHAY] DOMAIN DISCOVERY
 // ============================================================
 
-function animeHayIsProviderDomain(value) {
-    try {
-        const parsed = new URL(value);
-
-        return (
-            parsed.protocol === "https:" &&
-            parsed.hostname !== "animehay.tv" &&
-            /^animehay[a-z0-9-]*\.[a-z]{2,}$/i.test(
-                parsed.hostname
-            )
-        );
-    } catch (_) {
-        return false;
-    }
-}
-
-
-async function animeHayDiscoverDirectoryDomains(
-    forceRefresh = false
-) {
-    const now = Date.now();
-
-    if (
-        !forceRefresh &&
-        animeHayDomainListCache.length &&
-        now - animeHayDomainListCacheAt <
-            ANIMEHAY_DOMAIN_CACHE_TTL
-    ) {
-        return [...animeHayDomainListCache];
-    }
+async function animeHayDiscoverDirectoryDomains() {
 
     const found = [];
 
-    const addDomain = value => {
-        try {
-            const parsed = new URL(
-                String(value || "").trim()
-            );
-
-            if (!animeHayIsProviderDomain(parsed.href)) {
-                return;
-            }
-
-            const origin = parsed.origin;
-
-            if (!found.includes(origin)) {
-                found.push(origin);
-            }
-        } catch (_) {}
-    };
 
     try {
-        const response = await axios.get(
-            ANIMEHAY_DIRECTORY,
-            {
-                timeout: 15000,
-                maxRedirects: 5,
 
-                headers: {
-                    "User-Agent":
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
-
-                    "Accept":
-                        "text/html,application/xhtml+xml"
-                }
-            }
-        );
-
-        const html =
-            String(response.data || "");
-
-        // Domain chính trong JavaScript: D.main.
-
-        const mainMatch = html.match(
-            /["']main["']\s*:\s*["'](https?:\/\/[^"'\\]+)["']/i
-        );
-
-        if (mainMatch) {
-            addDomain(mainMatch[1]);
-        }
-
-        // Các domain dự phòng trong D.alts.
-
-        const altsMatch = html.match(
-            /["']alts["']\s*:\s*\[([\s\S]*?)\]/i
-        );
-
-        if (altsMatch) {
-            const urls =
-                altsMatch[1].match(
-                    /https?:\/\/[^"'\\\s,]+/gi
-                ) || [];
-
-            for (const url of urls) {
-                addDomain(url);
-            }
-        }
-
-        // Bổ sung domain từ các liên kết HTML.
-
-        const $ = cheerio.load(html);
-
-        $("a[href]").each((_, element) => {
-            const href =
-                $(element).attr("href");
-
-            if (!href) return;
-
-            try {
-                addDomain(
-                    new URL(
-                        href,
-                        ANIMEHAY_DIRECTORY
-                    ).href
-                );
-            } catch (_) {}
-        });
-
-    } catch (error) {
-        console.log(
-            "[ANIMEHAY] DIRECTORY ERROR:",
-            error?.message || error
-        );
-    }
-
-    if (found.length) {
-    animeHayDomainListCache = [...found];
-    animeHayDomainListCacheAt = Date.now();
-} else if (animeHayDomainListCache.length) {
-    console.log(
-        "[ANIMEHAY] USING CACHED DOMAINS:",
-        animeHayDomainListCache
-    );
-
-    return [...animeHayDomainListCache];
-}
-
-console.log(
-    "[ANIMEHAY] DIRECTORY DOMAINS:",
-    found
-);
-
-return found;
-}
-
-
-// ============================================================
-// [PRV-ANIMEHAY.06] [PROVIDERS: ANIMEHAY] ACTIVE DOMAIN RESOLUTION
-// ============================================================
-
-async function animeHayResolveActiveDomain(
-    candidates = []
-) {
-    let challengedDomain = null;
-
-    for (const candidate of candidates) {
-        if (!animeHayIsProviderDomain(candidate)) {
-            continue;
-        }
-
-        try {
-            console.log(
-                "[ANIMEHAY] TEST DOMAIN:",
-                candidate
-            );
-
-            const response = await axios.get(
-                candidate,
+        const response =
+            await axios.get(
+                ANIMEHAY_DIRECTORY,
                 {
-                    timeout: 12000,
+                    timeout: 15000,
                     maxRedirects: 5,
-                    validateStatus: () => true,
 
                     headers: {
                         "User-Agent":
@@ -29208,114 +29040,272 @@ async function animeHayResolveActiveDomain(
                 }
             );
 
-            const finalUrl =
-                response?.request?.res?.responseUrl ||
+
+        const html =
+            response.data || "";
+
+        const $ =
+            cheerio.load(html);
+
+
+        $("a[href]").each(
+            (_, el) => {
+
+                const href =
+                    $(el).attr("href");
+
+                if (!href) return;
+
+
+                try {
+
+                    const absolute =
+                        new URL(
+                            href,
+                            ANIMEHAY_DIRECTORY
+                        );
+
+                    const hostname =
+                        absolute.hostname
+                            .toLowerCase();
+
+
+                    if (
+                        hostname ===
+                        "animehay.tv"
+                    ) {
+
+                        return;
+                    }
+
+
+                    if (
+                        hostname.startsWith(
+                            "animehay"
+                        )
+                    ) {
+
+                        const domain =
+                            `${absolute.protocol}//${absolute.hostname}`;
+
+
+                        if (
+                            !found.includes(
+                                domain
+                            )
+                        ) {
+
+                            found.push(
+                                domain
+                            );
+                        }
+                    }
+
+                } catch (_) {}
+            }
+        );
+
+    } catch (e) {
+
+        console.log(
+            "[ANIMEHAY] DIRECTORY ERROR:",
+            e?.message || e
+        );
+    }
+
+
+    // Bootstrap chỉ là backup discovery.
+    // Không dùng nó để override domain đã tìm thấy.
+
+    for (
+        const domain of
+        ANIMEHAY_BOOTSTRAP_DOMAINS
+    ) {
+
+        if (
+            !found.includes(domain)
+        ) {
+
+            found.push(domain);
+        }
+    }
+
+
+    console.log(
+        "[ANIMEHAY] DIRECTORY DOMAINS:",
+        found
+    );
+
+
+    return found;
+}
+
+
+// ============================================================
+// [PRV-ANIMEHAY.06] [PROVIDERS: ANIMEHAY] ACTIVE DOMAIN RESOLUTION
+//
+// QUAN TRỌNG:
+// Cloudflare challenge KHÔNG có nghĩa domain chết.
+//
+// Nếu:
+// animehay13 → 302/redirect → animehay14
+//
+// thì animehay14 vẫn là ACTIVE DOMAIN.
+//
+// Challenge sẽ xử lý ở tầng request nội dung.
+// ============================================================
+
+async function animeHayResolveActiveDomain(
+    candidates = []
+) {
+
+    for (
+        const candidate of candidates
+    ) {
+
+        try {
+
+            console.log(
+                "[ANIMEHAY] TEST DOMAIN:",
+                candidate
+            );
+
+
+            const response =
+                await axios.get(
+                    candidate,
+                    {
+                        timeout: 12000,
+                        maxRedirects: 5,
+
+                        validateStatus:
+                            () => true,
+
+                        headers: {
+                            "User-Agent":
+                                "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+
+                            "Accept":
+                                "text/html,application/xhtml+xml"
+                        }
+                    }
+                );
+
+
+            let finalUrl =
                 candidate;
 
-            let finalOrigin = candidate;
 
             try {
-                finalOrigin =
-                    new URL(finalUrl).origin;
+
+                if (
+                    response?.request?.res?.responseUrl
+                ) {
+
+                    finalUrl =
+                        response.request.res.responseUrl;
+                }
+
             } catch (_) {}
 
-            const html =
-                String(response.data || "");
 
-            const pageTitle =
-                cheerio.load(html)("title")
-                    .text()
-                    .trim();
+            let finalOrigin =
+                candidate;
+
+
+            try {
+
+                finalOrigin =
+                    new URL(
+                        finalUrl
+                    ).origin;
+
+            } catch (_) {}
+
+
+            const html =
+                response.data || "";
+
 
             const challenge =
-                response.status === 403 ||
-                html.includes("challenge-platform") ||
-                html.includes("cf-chl-") ||
-                /just a moment|checking your browser/i.test(
-                    html
+                typeof html === "string" &&
+                (
+                    html.includes(
+                        "challenge-platform"
+                    ) ||
+                    html.includes(
+                        "cf-chl-"
+                    ) ||
+                    html.toLowerCase().includes(
+                        "just a moment"
+                    ) ||
+                    html.toLowerCase().includes(
+                        "checking your browser"
+                    )
                 );
 
-            const directoryNotice =
-                /đã chuyển sang tên miền mới|đang chuyển sang tên miền mới/i.test(
-                    pageTitle
-                );
 
             console.log(
                 "[ANIMEHAY] DOMAIN STATUS:",
-                {
-                    candidate,
-                    status: response.status,
-                    finalOrigin,
-                    challenge,
-                    pageTitle
-                }
+                candidate,
+                response.status,
+                "FINAL:",
+                finalOrigin
             );
 
-            if (
-                directoryNotice ||
-                !animeHayIsProviderDomain(finalOrigin)
-            ) {
-                continue;
-            }
+
+            console.log(
+                "[ANIMEHAY] DOMAIN CHALLENGE:",
+                finalOrigin,
+                challenge
+            );
+
+
+            // ------------------------------------------------
+            // HTTP 2xx/3xx + final AnimeHay hostname
+            // = domain usable.
+            //
+            // KHÔNG reject vì challenge.
+            // ------------------------------------------------
 
             if (
                 response.status >= 200 &&
-                response.status < 400
+                response.status < 400 &&
+                /animehay/i.test(
+                    finalOrigin
+                )
             ) {
-                animeHayActiveDomain =
-                    finalOrigin;
 
                 animeHayDirectoryActiveDomain =
                     finalOrigin;
 
-                animeHayActiveDomainAt =
-                    Date.now();
+                animeHayActiveDomain =
+                    finalOrigin;
+
 
                 console.log(
                     "[ANIMEHAY] ACTIVE DOMAIN:",
                     finalOrigin
                 );
 
+
                 return finalOrigin;
             }
 
-            if (
-                response.status === 403 &&
-                challenge &&
-                !challengedDomain
-            ) {
-                challengedDomain = candidate;
-            }
+        } catch (e) {
 
-        } catch (error) {
             console.log(
                 "[ANIMEHAY] DOMAIN ERROR:",
                 candidate,
-                error?.message || error
+                e?.message || e
             );
         }
     }
 
-    if (challengedDomain) {
-        animeHayActiveDomain =
-            challengedDomain;
-
-        animeHayDirectoryActiveDomain =
-            challengedDomain;
-
-        animeHayActiveDomainAt =
-            Date.now();
-
-        console.log(
-            "[ANIMEHAY] ACTIVE DOMAIN (CLOUDFLARE):",
-            challengedDomain
-        );
-
-        return challengedDomain;
-    }
 
     return null;
 }
+
 
 // ============================================================
 // [PRV-ANIMEHAY.07] [PROVIDERS: ANIMEHAY] ANIME SEARCH
@@ -30881,10 +30871,7 @@ function animeHayExtractPlayableUrls(
                 ) ||
                 lower.includes(
                     "/hls/"
-                ) ||
-lower.includes(
-    "/sora/"
-)
+                )
             )
         ) {
 
@@ -32286,8 +32273,7 @@ async function animeHayLoadLinks(
                         const trustedHost =
     /(^|\.)vipah06\.xyz$/i.test(hostname) ||
     /(^|\.)ahay\.video$/i.test(hostname) ||
-    /(^|\.)ahay\.stream$/i.test(hostname) ||
-    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(hostname);
+    /(^|\.)ahay\.stream$/i.test(hostname);
 
                         if (
                             parsedServerUrl.protocol !== "https:" ||
@@ -32330,22 +32316,12 @@ async function animeHayLoadLinks(
 
                     const resolveStartedAt = Date.now();
 
-const links =
-    /\/sora\//i.test(server.url)
-        ? [
-            {
-                url: server.url,
-                referer: server.url,
-                quality: 0,
-                isM3u8: true
-            }
-        ]
-        : await animeHayExtractVideoUrls(
-            server.url,
-            {
-                timeout: 8000
-            }
-        );
+const links = await animeHayExtractVideoUrls(
+    server.url,
+    {
+        timeout: 2200
+    }
+);
 
 console.log(
     "[ANIMEHAY] SERVER RESOLVE RESULT:",
@@ -32392,14 +32368,9 @@ return {
                     }
 
                     links.push({
-    ...item,
-
-    serverName:
-        server.name || "AnimeHay",
-
-    referer:
-        item.referer || server.url
-});
+                        ...item,
+                        referer: item.referer || server.url
+                    });
                 }
             }
         }
@@ -32682,16 +32653,16 @@ return {
         // =================================================
 
         const uniqueLinks =
-    [
-        ...new Map(
-            links.map(
-                link => [
-                    `${link.serverName || "AnimeHay"}|${link.url}`,
-                    link
-                ]
-            )
-        ).values()
-    ];
+            [
+                ...new Map(
+                    links.map(
+                        link => [
+                            link.url,
+                            link
+                        ]
+                    )
+                ).values()
+            ];
 
 
         console.log(
@@ -32753,10 +32724,6 @@ return {
             const originalUrl =
                 link.url;
 
-const serverLabel =
-    String(
-        link.serverName || "AnimeHay"
-    ).trim();
 
             const sourceReferer =
                 link.referer ||
@@ -32799,13 +32766,13 @@ const serverLabel =
                             0,
 
                         title:
-    `AnimeHay - ${serverLabel}`,
+                            "AnimeHay",
 
-name:
-    `AnimeHay - ${serverLabel}`,
+                        name:
+                            "AnimeHay",
 
-serverName:
-    serverLabel,
+                        serverName:
+                            "AnimeHay",
 
                         referer:
                             sourceReferer,
@@ -32845,7 +32812,7 @@ serverName:
                         behaviorHints: {
 
                             bingeGroup:
-    `animehay-${serverLabel.toLowerCase()}`,
+                                "animehay",
 
                             notWebReady:
                                 false
@@ -33448,36 +33415,20 @@ async function fetchAnimeHay(
             imdbId
         });
 
-
         // -----------------------------------------------------
         // 1. Xác định domain AnimeHay đang hoạt động
-        // Tự làm mới sau mỗi 5 phút.
         // -----------------------------------------------------
+        let domain =
+            animeHayActiveDomain ||
+            animeHayDirectoryActiveDomain ||
+            "";
 
-        let domain = "";
-
-        const activeDomainFresh =
-            animeHayActiveDomain &&
-            animeHayActiveDomainAt > 0 &&
-            Date.now() - animeHayActiveDomainAt <
-                ANIMEHAY_DOMAIN_CACHE_TTL;
-
-        if (activeDomainFresh) {
-            domain = animeHayActiveDomain;
-        } else {
-            animeHayActiveDomain = null;
-            animeHayDirectoryActiveDomain = null;
-
+        if (!domain) {
             try {
-                const domains =
-                    await animeHayDiscoverDirectoryDomains();
-
-                domain =
-                    await animeHayResolveActiveDomain(
-                        Array.isArray(domains)
-                            ? domains
-                            : []
-                    );
+                const domains = await animeHayDiscoverDirectoryDomains();
+                domain = await animeHayResolveActiveDomain(
+                    Array.isArray(domains) ? domains : []
+                );
             } catch (error) {
                 console.log(
                     "[ANIMEHAY] DOMAIN DISCOVERY ERROR:",
@@ -33489,17 +33440,15 @@ async function fetchAnimeHay(
         domain = String(
             domain ||
             animeHayActiveDomain ||
+            animeHayDirectoryActiveDomain ||
+            ANIMEHAY_DIRECTORY ||
             ""
         ).replace(/\/+$/, "");
 
         if (!domain) {
-            console.log(
-                "[ANIMEHAY] ABORT: no verified AnimeHay domain"
-            );
-
+            console.log("[ANIMEHAY] ABORT: no active domain");
             return [];
         }
-
 
         // -----------------------------------------------------
         // 2. Hàm tìm theo một tên.
@@ -38017,302 +37966,6 @@ registerMovinaProvider({
 
 const PLT_PHIMAPI_IMDB_TITLE_CACHE = new Map();
 
-
-// ============================================================
-// [PRV-PHIMLONGTIENG.DOMAIN] DOMAIN DISCOVERY
-// Đọc WEB_URL và WEB_OLD_DOMAINS từ trang chủ chính thức.
-// ============================================================
-
-const PLT_DOMAIN_DIRECTORY =
-    "https://phimlongtieng.app";
-
-const PLT_DOMAIN_CACHE_TTL =
-    5 * 60 * 1000;
-
-let PLT_DOMAIN_LIST_CACHE = [];
-let PLT_DOMAIN_LIST_CACHE_AT = 0;
-
-
-function pltIsProviderDomain(value) {
-    try {
-        const parsed = new URL(value);
-
-        return (
-            parsed.protocol === "https:" &&
-            /^(?:www\.)?baprang[a-z0-9-]*\.[a-z]{2,}$/i.test(
-                parsed.hostname
-            )
-        );
-    } catch (_) {
-        return false;
-    }
-}
-
-
-async function pltDiscoverDomains(
-    forceRefresh = false
-) {
-    const now = Date.now();
-
-    if (
-        !forceRefresh &&
-        PLT_DOMAIN_LIST_CACHE.length &&
-        now - PLT_DOMAIN_LIST_CACHE_AT <
-            PLT_DOMAIN_CACHE_TTL
-    ) {
-        return [...PLT_DOMAIN_LIST_CACHE];
-    }
-
-    const domains = [];
-
-    const addDomain = value => {
-        try {
-            let raw = String(value || "").trim();
-
-            if (!raw) return;
-
-            if (!/^https?:\/\//i.test(raw)) {
-                raw = "https://" + raw;
-            }
-
-            const parsed = new URL(raw);
-
-            if (!pltIsProviderDomain(parsed.href)) {
-                return;
-            }
-
-            const origin = parsed.origin;
-
-            if (!domains.includes(origin)) {
-                domains.push(origin);
-            }
-        } catch (_) {}
-    };
-
-    try {
-        const response = await axios.get(
-            PLT_DOMAIN_DIRECTORY,
-            {
-                timeout: 15000,
-                maxRedirects: 5,
-
-                headers: {
-                    "User-Agent":
-                        "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
-
-                    "Accept":
-                        "text/html,application/xhtml+xml"
-                }
-            }
-        );
-
-        const html =
-            String(response.data || "");
-
-        // 1. Domain chính: WEB_URL.
-
-        const activeUrlMatch = html.match(
-            /\bWEB_URL\s*=\s*["'](https?:\/\/[^"']+)["']/i
-        );
-
-        if (activeUrlMatch) {
-            addDomain(activeUrlMatch[1]);
-        } else {
-            // Dự phòng nếu trang chủ chỉ khai báo WEB_DOMAIN.
-
-            const activeDomainMatch = html.match(
-                /\bWEB_DOMAIN\s*=\s*["']([^"']+)["']/i
-            );
-
-            if (activeDomainMatch) {
-                addDomain(
-                    "https://www." +
-                    activeDomainMatch[1]
-                );
-            }
-        }
-
-        // 2. Các domain dự phòng:
-        // WEB_OLD_DOMAINS = ["www.baprang1.com", ...]
-
-        const oldDomainsMatch = html.match(
-            /\bWEB_OLD_DOMAINS\s*=\s*\[([\s\S]*?)\]/i
-        );
-
-        if (oldDomainsMatch) {
-            const entries =
-                oldDomainsMatch[1].matchAll(
-                    /["']([^"']+)["']/g
-                );
-
-            for (const entry of entries) {
-                addDomain(entry[1]);
-            }
-        }
-
-        // 3. Nếu trang chủ chuyển hướng trực tiếp
-        // sang một domain Bắp Rang hợp lệ.
-
-        const finalUrl =
-            response?.request?.res?.responseUrl ||
-            "";
-
-        if (finalUrl) {
-            addDomain(finalUrl);
-        }
-
-    } catch (error) {
-        console.log(
-            "[PHIMLONGTIENG] DOMAIN DIRECTORY ERROR:",
-            error?.message || error
-        );
-    }
-
-    if (domains.length) {
-    PLT_DOMAIN_LIST_CACHE =
-        [...domains];
-
-    PLT_DOMAIN_LIST_CACHE_AT =
-        Date.now();
-} else if (PLT_DOMAIN_LIST_CACHE.length) {
-    console.log(
-        "[PHIMLONGTIENG] USING CACHED DOMAINS:",
-        PLT_DOMAIN_LIST_CACHE
-    );
-
-    return [...PLT_DOMAIN_LIST_CACHE];
-}
-
-console.log(
-    "[PHIMLONGTIENG] DOMAIN DIRECTORY:",
-    domains
-);
-
-return domains;
-}
-
-
-async function pltResolveActiveDomain(
-    candidates = []
-) {
-    let challengedDomain = null;
-
-    for (const candidate of candidates) {
-        if (!pltIsProviderDomain(candidate)) {
-            continue;
-        }
-
-        try {
-            console.log(
-                "[PHIMLONGTIENG] TEST DOMAIN:",
-                candidate
-            );
-
-            const response = await axios.get(
-                candidate,
-                {
-                    timeout: 10000,
-                    maxRedirects: 5,
-
-                    validateStatus: () => true,
-
-                    headers: {
-                        "User-Agent":
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
-
-                        "Accept":
-                            "text/html,application/xhtml+xml"
-                    }
-                }
-            );
-
-            const finalUrl =
-                response?.request?.res?.responseUrl ||
-                candidate;
-
-            let finalOrigin = candidate;
-
-            try {
-                finalOrigin =
-                    new URL(finalUrl).origin;
-            } catch (_) {}
-
-            const html =
-                String(response.data || "");
-
-            const challenge =
-                response.status === 403 ||
-                html.includes("challenge-platform") ||
-                html.includes("cf-chl-") ||
-                /just a moment|checking your browser/i.test(
-                    html
-                );
-
-            console.log(
-                "[PHIMLONGTIENG] DOMAIN STATUS:",
-                {
-                    candidate,
-                    status: response.status,
-                    finalOrigin,
-                    challenge
-                }
-            );
-
-            if (
-                !pltIsProviderDomain(finalOrigin)
-            ) {
-                continue;
-            }
-
-            if (
-                response.status >= 200 &&
-                response.status < 400
-            ) {
-                console.log(
-                    "[PHIMLONGTIENG] ACTIVE DOMAIN:",
-                    finalOrigin
-                );
-
-                return finalOrigin;
-            }
-
-            // Domain được trang chủ công bố nhưng
-            // máy chủ MOVINA gặp Cloudflare 403:
-            // tiếp tục thử domain dự phòng.
-
-            if (
-                response.status === 403 &&
-                challenge &&
-                !challengedDomain
-            ) {
-                challengedDomain = candidate;
-            }
-
-        } catch (error) {
-            console.log(
-                "[PHIMLONGTIENG] DOMAIN TEST ERROR:",
-                candidate,
-                error?.message || error
-            );
-        }
-    }
-
-    // Nếu tất cả đều bị Cloudflare chặn,
-    // trả domain chính thức đầu tiên để fallback
-    // vẫn có thể mở bằng trình duyệt người dùng.
-
-    if (challengedDomain) {
-        console.log(
-            "[PHIMLONGTIENG] ACTIVE DOMAIN (CLOUDFLARE):",
-            challengedDomain
-        );
-
-        return challengedDomain;
-    }
-
-    return null;
-}
-
 async function pltGetPhimApiImdbTitleVariants(
     imdbId,
     streamType = "series",
@@ -38862,19 +38515,6 @@ const isCloudbetaHost =
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(streamHost);
 
-// PLT S2: chấp nhận domain gốc và các subdomain hợp lệ.
-const isMotchillPmmHost =
-    (
-        streamHost === "motchill59.com" ||
-        streamHost.endsWith(".motchill59.com")
-    ) &&
-    /^\/pmm2\//i.test(streamUrl.pathname);
-
-// PLT HY3: chỉ cho phép đường dẫn sora trên trycloudflare.
-const isTryCloudflareSoraHost =
-    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(streamHost) &&
-    /^\/sora\//i.test(streamUrl.pathname);
-
 // CDN được CloudStream PhimLongTieng hỗ trợ.
 const isByteTransformHost =
     isPltByteTransformUrl(streamUrl.href);
@@ -38886,8 +38526,6 @@ const allowedHost =
     isFbcdmHost ||
     isCloudbetaHost ||
     isCbPlayHost ||
-    isMotchillPmmHost ||
-    isTryCloudflareSoraHost ||
     isByteTransformHost;
 
 if (!allowedHost) {
@@ -38915,17 +38553,11 @@ if (isCbPlayHost) {
             ? "https://play.cbplay.live/"
             : "https://play.cbplay.cc/";
 
-} else if (isTryCloudflareSoraHost) {
-
-    streamReferer =
-        "https://abyss.rophim12.com/";
-
 } else if (
     is1PhimHost ||
     is8PhimHost ||
     isRophimHost ||
-    isCloudbetaHost ||
-    isMotchillPmmHost
+    isCloudbetaHost
 ) {
 
     streamReferer =
@@ -38938,16 +38570,13 @@ if (isCbPlayHost) {
 
 }
 
+
 // =================================================
 // GIỮ REFERER GỐC KHI ĐƯA QUA PROXY
 // =================================================
 
 const effectiveReferer =
-    (
-        isCbPlayHost ||
-        isMotchillPmmHost ||
-        isTryCloudflareSoraHost
-    )
+    isCbPlayHost
         ? streamReferer
         : (
             referer ||
@@ -39315,65 +38944,6 @@ title:
 
     }
 
-// ============================================================
-// PLT SERVER CLASSIFIER
-// Phân loại theo URL thực tế, không theo thứ tự player.
-// ============================================================
-
-function pltDetectServer(
-    value,
-    fallback = "Direct"
-) {
-    try {
-        const parsed = new URL(
-            String(value || "").trim()
-        );
-
-        const host =
-            parsed.hostname.toLowerCase();
-
-        const path =
-            parsed.pathname.toLowerCase();
-
-        // S1: Rophim direct M3U8.
-        if (
-            host === "player.rophim12.com" &&
-            path.startsWith("/file/play/")
-        ) {
-            return "S1";
-        }
-
-        // S2: Motchill PMM2.
-        if (
-    (
-        host === "motchill59.com" ||
-        host.endsWith(".motchill59.com")
-    ) &&
-    path.startsWith("/pmm2/")
-) {
-    return "S2";
-}
-
-        // HY3: Cloudflare Sora.
-        if (
-            /^[a-z0-9-]+\.trycloudflare\.com$/i.test(host) &&
-            path.startsWith("/sora/")
-        ) {
-            return "HY3";
-        }
-
-        // Trang trung gian, không phải stream trực tiếp.
-        if (
-            host === "abyss.rophim12.com"
-        ) {
-            return "HY3-ABYSS";
-        }
-
-    } catch (_) {}
-
-    return fallback;
-}
-
     // ============================================================
     // 8. PLAY2
     // ============================================================
@@ -39387,7 +38957,7 @@ function pltDetectServer(
         const found = [];
 
         const regex =
-    /https?:\/\/[^"'<>\\\s]+\/play(?:2|5)\.php\?[^"'<>\\\s]+/gi;
+            /https?:\/\/[^"'<>\\\s]+\/play2\.php\?[^"'<>\\\s]+/gi;
 
         let m;
 
@@ -39419,9 +38989,9 @@ function pltDetectServer(
         }
 
         console.log(
-    `[PHIMLONGTIENG] ${labelPrefix} PLAYER WRAPPER COUNT:`,
-    found.length
-);
+            `[PHIMLONGTIENG] ${labelPrefix} play2 count:`,
+            found.length
+        );
 
         for (
             const play2Url
@@ -39468,22 +39038,12 @@ function pltDetectServer(
                     )
                 ) {
 
-                    const serverKey =
-    pltDetectServer(
-        decoded,
-        labelPrefix
-    );
-
-if (
-    serverKey !== "HY3-ABYSS"
-) {
-    addStream(
-        decoded,
-        `${labelPrefix} - ${serverKey} Direct`,
-        baseUrl,
-        serverKey
-    );
-}
+                    addStream(
+                        decoded,
+                        `${labelPrefix} - Direct`,
+                        baseUrl,
+                        labelPrefix
+                    );
 
                 }
 
@@ -39516,16 +39076,11 @@ if (
 
         const patterns = [
 
-    // M3U8 tuyệt đối.
-    /https?:\/\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi,
+            /https?:\/\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi,
 
-    // M3U8 có dấu / được escape trong JavaScript.
-    /https?:\\\/\\\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi,
+            /https?:\\\/\\\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi
 
-    // S2: URL tương đối của motchill59.
-    /\/pmm2\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi
-
-];
+        ];
 
         for (
             const regex
@@ -39539,33 +39094,19 @@ if (
             ) {
 
                 let url =
-    m[0]
-        .replace(
-            /\\\//g,
-            "/"
-        )
-        .replace(
-            /\\u0026/gi,
-            "&"
-        )
-        .replace(
-            /&amp;/gi,
-            "&"
-        )
-        .replace(
-            /[)"';,]+$/g,
-            ""
-        );
-
-// S2 có thể được nhúng dưới dạng đường dẫn tương đối.
-if (
-    url.startsWith("/pmm2/")
-) {
-    url = new URL(
-        url,
-        "https://www.motchill59.com"
-    ).href;
-}
+                    m[0]
+                        .replace(
+                            /\\\//g,
+                            "/"
+                        )
+                        .replace(
+                            /\\u0026/g,
+                            "&"
+                        )
+                        .replace(
+                            /[)"';,]+$/g,
+                            ""
+                        );
 
                 if (
                     !found.includes(url)
@@ -39591,18 +39132,12 @@ if (
             of found
         ) {
 
-const detectedServer =
-    pltDetectServer(
-        url,
-        label
-    );
-
-addStream(
-    url,
-    `${label} - ${detectedServer}`,
-    baseUrl,
-    detectedServer
-);
+            addStream(
+                url,
+                `${label} - M3U8`,
+                baseUrl,
+                label
+            );
 
         }
 
@@ -39680,10 +39215,12 @@ addStream(
                     );
 
                 if (
-    /\/play(?:2|5)\.php$/i.test(
-        parsed.pathname
-    )
-) {
+                    parsed.pathname
+                        .toLowerCase()
+                        .includes(
+                            "/play2.php"
+                        )
+                ) {
 
                     const hash =
                         parsed.searchParams.get(
@@ -39709,22 +39246,13 @@ addStream(
                             )
                         ) {
 
-                            const serverKey =
-    pltDetectServer(
-        decoded,
-        "VB"
-    );
+                            addStream(
+                                decoded,
+                                "VB - Direct M3U8",
+                                baseUrl,
+                                "S1/S2"
+                            );
 
-if (
-    serverKey !== "HY3-ABYSS"
-) {
-    addStream(
-        decoded,
-        `VB - ${serverKey} Direct M3U8`,
-        baseUrl,
-        serverKey
-    );
-}
                         }
 
                     }
@@ -39759,378 +39287,115 @@ if (
     // ============================================================
 
     function extractDataUrls(
-    html,
-    baseUrl
-) {
-    const urls = [];
-    const seen = new Set();
-
-    const regex =
-        /\bdata-url\s*=\s*(['"])(.*?)\1/gi;
-
-    let match;
-
-    while (
-        (match = regex.exec(String(html || ""))) !== null
+        html,
+        baseUrl
     ) {
-        const raw = decodeHtml(
-            match[2]
-        ).trim();
 
-        const absoluteUrl = absUrl(
-            raw,
-            baseUrl
-        );
+        const urls = [];
 
-        if (
-            !absoluteUrl ||
-            seen.has(absoluteUrl)
+        const regex =
+            /\bdata-url\s*=\s*(['"])(.*?)\1/gi;
+
+        let m;
+
+        while (
+            (m = regex.exec(html)) !== null
         ) {
-            continue;
-        }
 
-        seen.add(absoluteUrl);
-        urls.push(absoluteUrl);
-    }
+            const raw =
+                decodeHtml(
+                    m[2]
+                ).trim();
 
-    console.log(
-        "[PHIMLONGTIENG] DATA URL CANDIDATES:",
-        urls
-    );
-
-    for (const url of urls) {
-        try {
-            const parsed = new URL(url);
-
-            // URL player có hash: giải mã để phân loại
-            // đúng S1 / S2 / HY3.
             if (
-                /\/play(?:2|5)\.php$/i.test(
-                    parsed.pathname
-                )
+                !urls.includes(raw)
             ) {
-                const hash =
-                    parsed.searchParams.get("hash");
 
-                if (!hash) {
-                    continue;
-                }
-
-                const decoded =
-                    decodeBase64Url(hash);
-
-                const serverKey =
-                    pltDetectServer(
-                        decoded,
-                        "Direct"
-                    );
-
-                console.log(
-                    "[PHIMLONGTIENG] DATA URL DECODED:",
-                    {
-                        player: url,
-                        decoded,
-                        server: serverKey
-                    }
+                urls.push(
+                    raw
                 );
 
-                if (
-                    decoded &&
-                    /^https?:\/\//i.test(decoded) &&
-                    serverKey !== "HY3-ABYSS"
-                ) {
-                    addStream(
-                        decoded,
-                        `DATA URL - ${serverKey}`,
-                        baseUrl,
-                        serverKey
-                    );
-                }
+            }
 
+        }
+
+        console.log(
+            "[PHIMLONGTIENG] data-url:",
+            urls
+        );
+
+        for (
+            const raw
+            of urls
+        ) {
+
+            const url =
+                absUrl(
+                    raw,
+                    baseUrl
+                );
+
+            if (!url) {
                 continue;
             }
 
-            // M3U8 trực tiếp trong data-url.
-            const serverKey =
-                pltDetectServer(url, "");
+            try {
 
-            if (
-                serverKey === "S1" ||
-                serverKey === "S2" ||
-                serverKey === "HY3"
-            ) {
-                addStream(
-                    url,
-                    `DATA URL - ${serverKey}`,
-                    baseUrl,
-                    serverKey
-                );
-            }
-
-            // Abyss được giữ nguyên trong urls để
-            // extractAbyssSoraStreams() xử lý tiếp.
-
-        } catch (error) {
-            console.log(
-                "[PHIMLONGTIENG] DATA URL PARSE ERROR:",
-                error?.message || error
-            );
-        }
-    }
-
-    // Quan trọng: trả về toàn bộ URL, kể cả Abyss.
-    return urls;
-}
-
-// ============================================================
-// PLT HY3 / S2 - ABYSS RESOLVER
-// Tìm stream từ redirect, HTML, JavaScript, iframe,
-// meta refresh và URL được nhúng trong trang Abyss.
-// ============================================================
-
-async function extractAbyssSoraStreams(
-    dataUrls,
-    baseUrl,
-    labelPrefix = "PLT"
-) {
-    const seenAbyss = new Set();
-    const seenStreams = new Set();
-
-    for (const raw of dataUrls || []) {
-        const abyssUrl = absUrl(
-            raw,
-            baseUrl
-        );
-
-        if (!abyssUrl) {
-            continue;
-        }
-
-        let parsedAbyss;
-
-        try {
-            parsedAbyss = new URL(abyssUrl);
-        } catch (_) {
-            continue;
-        }
-
-        if (
-            parsedAbyss.protocol !== "https:" ||
-            parsedAbyss.hostname !== "abyss.rophim12.com" ||
-            seenAbyss.has(abyssUrl)
-        ) {
-            continue;
-        }
-
-        seenAbyss.add(abyssUrl);
-
-        try {
-            console.log(
-                "[PHIMLONGTIENG] HY3 ABYSS FETCH:",
-                abyssUrl
-            );
-
-            const response = await axios.get(
-                abyssUrl,
-                {
-                    timeout: 10000,
-                    maxRedirects: 5,
-                    responseType: "text",
-                    validateStatus: () => true,
-
-                    headers: {
-                        "User-Agent":
-                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
-                            "AppleWebKit/537.36 (KHTML, like Gecko) " +
-                            "Chrome/131.0.0.0 Safari/537.36",
-
-                        "Referer":
-                            baseUrl ||
-                            "https://www.baprang3.com/"
-                    }
-                }
-            );
-
-            const html = String(
-                response?.data || ""
-            )
-                .replace(/\\\//g, "/")
-                .replace(/\\u002F/gi, "/")
-                .replace(/\\u003A/gi, ":")
-                .replace(/\\x2f/gi, "/")
-                .replace(/\\x3a/gi, ":")
-                .replace(/&amp;/gi, "&")
-                .replace(/&#x2f;/gi, "/");
-
-            const finalUrl =
-                response?.request?.res?.responseUrl ||
-                response?.request?.responseURL ||
-                response?.request?._redirectable?._currentUrl ||
-                abyssUrl;
-
-            console.log(
-                "[PHIMLONGTIENG] HY3 ABYSS RESPONSE:",
-                {
-                    status: response?.status,
-                    finalUrl,
-                    contentType:
-                        response?.headers?.["content-type"] || "",
-                    bodyLength: html.length
-                }
-            );
-
-            const candidates = new Set();
-
-            const addCandidate = value => {
-                try {
-                    const url = new URL(
-                        decodeHtml(String(value || "").trim()),
-                        finalUrl
+                const parsed =
+                    new URL(
+                        url
                     );
 
-                    if (
-                        url.protocol !== "https:"
-                    ) {
-                        return;
+                if (
+                    parsed.pathname
+                        .toLowerCase()
+                        .includes(
+                            "/play2.php"
+                        )
+                ) {
+
+                    const hash =
+                        parsed.searchParams.get(
+                            "hash"
+                        );
+
+                    if (hash) {
+
+                        const decoded =
+                            decodeBase64Url(
+                                hash
+                            );
+
+                        console.log(
+                            "[PHIMLONGTIENG] data-url decoded:",
+                            decoded
+                        );
+
+                        if (
+                            decoded &&
+                            /^https?:\/\//i.test(
+                                decoded
+                            )
+                        ) {
+
+                            addStream(
+                                decoded,
+                                "Server - Direct M3U8",
+                                baseUrl,
+                                "S2"
+                            );
+
+                        }
+
                     }
 
-                    const server =
-                        pltDetectServer(url.href, "");
-
-                    if (
-                        server === "HY3" ||
-                        server === "S2"
-                    ) {
-                        candidates.add(url.href);
-                    }
-                } catch (_) {}
-            };
-
-            // 1. URL cuối cùng sau redirect.
-            addCandidate(finalUrl);
-
-            // 2. Location header.
-            const location =
-                response?.headers?.location;
-
-            if (location) {
-                addCandidate(location);
-            }
-
-            // 3. HY3 URL tuyệt đối trong HTML / JavaScript.
-            const hy3Regex =
-                /https?:\/\/[a-z0-9-]+\.trycloudflare\.com\/sora\/[^"'<>\\\s`]+/gi;
-
-            let match;
-
-            while (
-                (match = hy3Regex.exec(html)) !== null
-            ) {
-                addCandidate(match[0]);
-            }
-
-            // 4. S2 URL tuyệt đối.
-            const s2Regex =
-                /https?:\/\/[^"'<>\\\s`]+motchill59\.com\/pmm2\/[^"'<>\\\s`]+\.m3u8(?:\?[^"'<>\\\s`]*)?/gi;
-
-            while (
-                (match = s2Regex.exec(html)) !== null
-            ) {
-                addCandidate(match[0]);
-            }
-
-            // 5. S2 URL tương đối.
-            const relativeS2Regex =
-                /\/pmm2\/[^"'<>\\\s`]+\.m3u8(?:\?[^"'<>\\\s`]*)?/gi;
-
-            while (
-                (match = relativeS2Regex.exec(html)) !== null
-            ) {
-                addCandidate(
-                    new URL(
-                        match[0],
-                        "https://www.motchill59.com/"
-                    ).href
-                );
-            }
-
-            // 6. iframe / source.
-            const iframeRegex =
-                /<(?:iframe|source)[^>]+(?:src|data-src)\s*=\s*(['"])(.*?)\1/gi;
-
-            while (
-                (match = iframeRegex.exec(html)) !== null
-            ) {
-                addCandidate(match[2]);
-            }
-
-            // 7. Meta refresh.
-            const metaRegex =
-                /<meta[^>]+http-equiv\s*=\s*(['"])refresh\1[^>]+content\s*=\s*(['"])[^"']*url\s*=\s*([^"']+)\2/gi;
-
-            while (
-                (match = metaRegex.exec(html)) !== null
-            ) {
-                addCandidate(match[3]);
-            }
-
-            const candidateList =
-                Array.from(candidates);
-
-            console.log(
-                "[PHIMLONGTIENG] HY3/S2 CANDIDATES:",
-                candidateList.map(url => ({
-                    url,
-                    server: pltDetectServer(url, "")
-                }))
-            );
-
-            for (const candidate of candidateList) {
-                if (seenStreams.has(candidate)) {
-                    continue;
                 }
 
-                seenStreams.add(candidate);
+            } catch (_) {}
 
-                const serverKey =
-                    pltDetectServer(candidate, "");
-
-                const streamReferer =
-                    serverKey === "S2"
-                        ? "https://www.motchill59.com/"
-                        : "https://abyss.rophim12.com/";
-
-                addStream(
-                    candidate,
-                    `${labelPrefix} - ${serverKey}`,
-                    streamReferer,
-                    serverKey
-                );
-            }
-
-            if (!candidateList.length) {
-                console.log(
-                    "[PHIMLONGTIENG] HY3/S2 NOT FOUND:",
-                    {
-                        status: response?.status,
-                        finalUrl,
-                        bodyPreview: html.slice(0, 1200)
-                    }
-                );
-            }
-
-        } catch (error) {
-            console.log(
-                "[PHIMLONGTIENG] HY3 ABYSS ERROR:",
-                {
-                    status: error?.response?.status,
-                    message:
-                        error?.message || String(error)
-                }
-            );
         }
+
     }
-}
 
     // ============================================================
     // 12. SUPPORT CONTEXT HELPERS
@@ -40625,33 +39890,12 @@ async function extractAbyssSoraStreams(
     // ============================================================
     // 13. SEARCH
     // ============================================================
+
     
-    let directUrl = "";
+    let directUrl =
+        "https://phimlongtieng.link";
 
     try {
-
-        // --------------------------------------------------------
-        // 13.0. DOMAIN DISCOVERY
-        // --------------------------------------------------------
-
-        const pltDomains =
-            await pltDiscoverDomains();
-
-        directUrl =
-            await pltResolveActiveDomain(
-                pltDomains
-            );
-
-        if (!directUrl) {
-            throw new Error(
-                "Không tìm được domain PhimLongTieng hợp lệ từ trang chủ."
-            );
-        }
-
-        console.log(
-            "[PHIMLONGTIENG] SELECTED SEARCH DOMAIN:",
-            directUrl
-        );
 
         // ========================================================
         // 13. SEARCH — UNIVERSAL IDENTITY TITLES
@@ -43061,16 +42305,10 @@ for (
     // 20.7. DATA URL
     // ======================================================
 
-    const pltDataUrls = extractDataUrls(
-    playerHtml,
-    playerFinalUrl
-);
-
-await extractAbyssSoraStreams(
-    pltDataUrls,
-    playerFinalUrl,
-    streamPrefix
-);
+    extractDataUrls(
+        playerHtml,
+        playerFinalUrl
+    );
 
 
     // ======================================================
@@ -43088,25 +42326,19 @@ await extractAbyssSoraStreams(
     // ======================================================
 
     if (
-    /\.m3u8(?:[?#]|$)/i.test(
-        playerUrl
-    )
-) {
+        /\.m3u8(?:[?#]|$)/i.test(
+            playerUrl
+        )
+    ) {
 
-    const decryptedServer =
-        pltDetectServer(
+        addStream(
             playerUrl,
+            `${streamPrefix} - Decrypted M3U8`,
+            playerFinalUrl,
             "S2"
         );
 
-    addStream(
-        playerUrl,
-        `${streamPrefix} - ${decryptedServer} Decrypted M3U8`,
-        playerFinalUrl,
-        decryptedServer
-    );
-
-}
+    }
 
 
     // ======================================================
@@ -52887,9 +52119,9 @@ const externalStreams = [
             movieName,
 
         externalUrl:
-    "https://my-strem-addon.vercel.app/plt-fallback?title=" +
-    encodeURIComponent(movieName)
-
+            "https://phimlongtieng.link/search/" +
+            toSlug(movieName) +
+            "/"
     },
 
     // -------------------------------------------------
@@ -52957,10 +52189,15 @@ if (!hasAnimeHayStream && animeProvidersEnabled) {
             animeHayFallbackTitle,
 
         externalUrl:
-    "https://my-strem-addon.vercel.app/animehay-fallback?title=" +
-    encodeURIComponent(
-        animeHayFallbackTitle
-    )
+            (
+                animeHayActiveDomain ||
+                animeHayDirectoryActiveDomain ||
+                ANIMEHAY_DIRECTORY
+            ) +
+            "/tim-kiem?keyword=" +
+            encodeURIComponent(
+                animeHayFallbackTitle
+            )
     });
 
     console.info(
@@ -53546,149 +52783,6 @@ app.use(
 
         next();
 
-    }
-);
-
-
-// ============================================================
-// [ROUTE-PLT-FALLBACK] [PROVIDERS: PHIMLONGTIENG]
-// DYNAMIC PHIMLONGTIENG FALLBACK REDIRECT
-// ============================================================
-
-app.get(
-    "/plt-fallback",
-    async (req, res) => {
-        const title =
-            String(req.query.title || "").trim();
-
-        if (!title) {
-            return res
-                .status(400)
-                .send("Missing PhimLongTieng title");
-        }
-
-        try {
-            const domains =
-                await pltDiscoverDomains(true);
-
-            const domain =
-    await pltResolveActiveDomain(domains) ||
-    domains[0] ||
-    null;
-
-            if (!domain) {
-                throw new Error(
-                    "No valid PhimLongTieng domain"
-                );
-            }
-
-            const targetUrl =
-                domain +
-                "/search/" +
-                toSlug(title) +
-                "/";
-
-            console.log(
-                "[PHIMLONGTIENG FALLBACK] REDIRECT:",
-                targetUrl
-            );
-
-            res.setHeader(
-                "Cache-Control",
-                "no-store"
-            );
-
-            return res.redirect(
-                302,
-                targetUrl
-            );
-
-        } catch (error) {
-            console.error(
-                "[PHIMLONGTIENG FALLBACK] ERROR:",
-                error?.message || error
-            );
-
-            return res
-                .status(502)
-                .send(
-                    "Unable to resolve current PhimLongTieng domain."
-                );
-        }
-    }
-);
-
-
-// ============================================================
-// [ROUTE-ANIMEHAY-FALLBACK] [PROVIDERS: ANIMEHAY]
-// DYNAMIC ANIMEHAY FALLBACK REDIRECT
-// ============================================================
-
-app.get(
-    "/animehay-fallback",
-    async (req, res) => {
-        const title =
-            String(req.query.title || "").trim();
-
-        if (!title) {
-            return res
-                .status(400)
-                .send("Missing AnimeHay title");
-        }
-
-        try {
-            const domains =
-                await animeHayDiscoverDirectoryDomains(true);
-
-            let domain =
-                await animeHayResolveActiveDomain(
-                    domains
-                );
-
-            // Nếu máy chủ gặp Cloudflare ở mọi domain,
-            // dùng domain chính thức đầu tiên được trang chủ công bố.
-            if (!domain) {
-                domain = domains[0] || null;
-            }
-
-            if (!domain) {
-                throw new Error(
-                    "No AnimeHay domain found on official directory"
-                );
-            }
-
-            const targetUrl =
-                domain +
-                "/tim-kiem?keyword=" +
-                encodeURIComponent(title);
-
-            console.log(
-                "[ANIMEHAY FALLBACK] REDIRECT:",
-                targetUrl
-            );
-
-            res.setHeader(
-                "Cache-Control",
-                "no-store"
-            );
-
-            return res.redirect(
-                302,
-                targetUrl
-            );
-
-        } catch (error) {
-            console.error(
-                "[ANIMEHAY FALLBACK] ERROR:",
-                error?.message || error
-            );
-
-            return res
-                .status(502)
-                .send(
-                    "Unable to resolve current AnimeHay domain."
-                );
-        }
     }
 );
 
@@ -60214,7 +59308,7 @@ const ANIMEHAY_PROXY_BASE =
     "https://my-strem-addon.vercel.app";
 
 const ANIMEHAY_STREAM_HOST_REGEX =
-    /^(?:(?:[a-z0-9-]+\.)*(?:vipah06\.xyz|ahay\.video|ahay\.stream)|[a-z0-9-]+\.trycloudflare\.com)$/i;
+    /^[a-z0-9-]+\.vipah06\.xyz$/i;
 
 
 // =====================================================
@@ -61603,14 +60697,6 @@ const isCloudbetaHost =
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(hostname);
 
-const isMotchillPmmHost =
-    /^www\.motchill59\.com$/i.test(hostname) &&
-    /^\/pmm2\//i.test(targetUrl.pathname);
-
-const isTryCloudflareSoraHost =
-    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(hostname) &&
-    /^\/sora\//i.test(targetUrl.pathname);
-
 // Nhận diện CDN cần byte alignment.
 const isByteTransformRequest =
     isPltByteTransformUrl(targetUrl.href);
@@ -61622,8 +60708,6 @@ const allowedHost =
     isFbcdmHost ||
     isCloudbetaHost ||
     isCbPlayHost ||
-    isMotchillPmmHost ||
-    isTryCloudflareSoraHost ||
     isByteTransformRequest;
 
             if (!allowedHost) {
@@ -61923,25 +61007,14 @@ if (isM3U8) {
                             absolute.hostname
                                 .toLowerCase();
 
-const childAllowed =
-    /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
-    /^www\.8phim1\.com$/i.test(childHost) ||
-    /^player\.rophim12\.com$/i.test(childHost) ||
-    /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
-    /^api\.cloudbeta\.win$/i.test(childHost) ||
-    /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
-
-    (
-        /^www\.motchill59\.com$/i.test(childHost) &&
-        /^\/pmm2\//i.test(absolute.pathname)
-    ) ||
-
-    (
-        /^[a-z0-9-]+\.trycloudflare\.com$/i.test(childHost) &&
-        /^\/sora\//i.test(absolute.pathname)
-    ) ||
-
-    isPltByteTransformUrl(absolute.href);
+  const childAllowed =
+     /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
+     /^www\.8phim1\.com$/i.test(childHost) ||
+     /^player\.rophim12\.com$/i.test(childHost) ||
+     /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
+     /^api\.cloudbeta\.win$/i.test(childHost) ||
+     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
+     isPltByteTransformUrl(absolute.href);
 
                         if (
                             !childAllowed
