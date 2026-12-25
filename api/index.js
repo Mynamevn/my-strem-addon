@@ -38862,9 +38862,12 @@ const isCloudbetaHost =
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(streamHost);
 
-// PLT S2: chỉ cho phép đúng đường dẫn pmm2.
+// PLT S2: chấp nhận domain gốc và các subdomain hợp lệ.
 const isMotchillPmmHost =
-    /^www\.motchill59\.com$/i.test(streamHost) &&
+    (
+        streamHost === "motchill59.com" ||
+        streamHost.endsWith(".motchill59.com")
+    ) &&
     /^\/pmm2\//i.test(streamUrl.pathname);
 
 // PLT HY3: chỉ cho phép đường dẫn sora trên trycloudflare.
@@ -43085,19 +43088,25 @@ await extractAbyssSoraStreams(
     // ======================================================
 
     if (
-        /\.m3u8(?:[?#]|$)/i.test(
-            playerUrl
-        )
-    ) {
+    /\.m3u8(?:[?#]|$)/i.test(
+        playerUrl
+    )
+) {
 
-        addStream(
+    const decryptedServer =
+        pltDetectServer(
             playerUrl,
-            `${streamPrefix} - Decrypted M3U8`,
-            playerFinalUrl,
             "S2"
         );
 
-    }
+    addStream(
+        playerUrl,
+        `${streamPrefix} - ${decryptedServer} Decrypted M3U8`,
+        playerFinalUrl,
+        decryptedServer
+    );
+
+}
 
 
     // ======================================================
