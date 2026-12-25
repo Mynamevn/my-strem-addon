@@ -28876,10 +28876,18 @@ const ANIMEHAY_BOOTSTRAP_DOMAINS = [
 const ANIMEHAY_DOMAIN_CACHE_TTL =
     5 * 60 * 1000;
 
-let animeHayDomainResolvedAt = 0;
+// Cache danh sách domain lấy từ trang chính thức.
+let animeHayDomainListCache = [];
+let animeHayDomainListCacheAt = 0;
+
+// Thời điểm domain hoạt động được xác nhận.
+let animeHayActiveDomainAt = 0;
 
 let animeHayActiveDomain = null;
 let animeHayDirectoryActiveDomain = null;
+
+// Giữ biến này vì logic handoff hiện tại vẫn đang sử dụng.
+let animeHayDomainResolvedAt = 0;
 
 
 // ============================================================
@@ -33444,18 +33452,33 @@ async function fetchAnimeHay(
             domain = animeHayActiveDomain;
         } else {
             animeHayActiveDomain = null;
-            animeHayDirectoryActiveDomain = null;
-
-            try {
-                const domains =
+            animeHayDirectoryActiveDomain = null;            try {
+                const discoveredDomains =
                     await animeHayDiscoverDirectoryDomains();
+
+                // Ưu tiên domain được trang chính thức công bố.
+                // Nếu không tìm được, thử tiếp các domain dự phòng.
+
+                const domains = [
+                    ...new Set([
+                        ...(Array.isArray(discoveredDomains)
+                            ? discoveredDomains
+                            : []),
+
+                        ...ANIMEHAY_BOOTSTRAP_DOMAINS
+                    ])
+                ];
+
+                console.log(
+                    "[ANIMEHAY] DOMAIN CANDIDATES:",
+                    domains
+                );
 
                 domain =
                     await animeHayResolveActiveDomain(
-                        Array.isArray(domains)
-                            ? domains
-                            : []
+                        domains
                     );
+
             } catch (error) {
                 console.log(
                     "[ANIMEHAY] DOMAIN DISCOVERY ERROR:",
