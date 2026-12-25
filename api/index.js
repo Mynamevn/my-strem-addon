@@ -52530,26 +52530,11 @@ if (!hasAnimeHayStream && animeProvidersEnabled) {
 
         title:
             "Tìm AnimeHay - " +
-            animeHayFallbackTitle,
-
-        externalUrl:
-    "https://my-strem-addon.vercel.app/animehay-fallback?title=" +
-    encodeURIComponent(
-        animeHayFallbackTitle
-    )
-        ? (
-            (
-                animeHayActiveDomain ||
-                animeHayDirectoryActiveDomain
-            ) +
-            "/tim-kiem?keyword=" +
+            animeHayFallbackTitle,        externalUrl:
+            "https://my-strem-addon.vercel.app/animehay-fallback?title=" +
             encodeURIComponent(
                 animeHayFallbackTitle
             )
-        )
-        : (
-            ANIMEHAY_DIRECTORY + "/"
-        )
     });
 
     console.info(
@@ -53225,9 +53210,27 @@ app.get(
                 .send("Missing AnimeHay title");
         }
 
-        try {
-            const domains =
+        try {            const discoveredDomains =
                 await animeHayDiscoverDirectoryDomains(true);
+
+            // Ưu tiên domain mới được trang chính thức công bố.
+            // Nếu thiếu hoặc không truy cập được,
+            // tiếp tục thử các domain dự phòng đã biết.
+
+            const domains = [
+                ...new Set([
+                    ...(Array.isArray(discoveredDomains)
+                        ? discoveredDomains
+                        : []),
+
+                    ...ANIMEHAY_BOOTSTRAP_DOMAINS
+                ])
+            ];
+
+            console.log(
+                "[ANIMEHAY FALLBACK] DOMAIN CANDIDATES:",
+                domains
+            );
 
             let domain =
                 await animeHayResolveActiveDomain(
