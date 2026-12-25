@@ -39342,11 +39342,14 @@ function pltDetectServer(
 
         // S2: Motchill PMM2.
         if (
-            host === "www.motchill59.com" &&
-            path.startsWith("/pmm2/")
-        ) {
-            return "S2";
-        }
+    (
+        host === "motchill59.com" ||
+        host.endsWith(".motchill59.com")
+    ) &&
+    path.startsWith("/pmm2/")
+) {
+    return "S2";
+}
 
         // HY3: Cloudflare Sora.
         if (
@@ -39381,7 +39384,7 @@ function pltDetectServer(
         const found = [];
 
         const regex =
-            /https?:\/\/[^"'<>\\\s]+\/play2\.php\?[^"'<>\\\s]+/gi;
+    /https?:\/\/[^"'<>\\\s]+\/play(?:2|5)\.php\?[^"'<>\\\s]+/gi;
 
         let m;
 
@@ -39413,9 +39416,9 @@ function pltDetectServer(
         }
 
         console.log(
-            `[PHIMLONGTIENG] ${labelPrefix} play2 count:`,
-            found.length
-        );
+    `[PHIMLONGTIENG] ${labelPrefix} PLAYER WRAPPER COUNT:`,
+    found.length
+);
 
         for (
             const play2Url
@@ -39877,9 +39880,9 @@ if (
 }
 
 // ============================================================
-// PLT HY3 - ABYSS RESOLVER
-// Lấy URL trycloudflare /sora/ động từ trang Abyss.
-// Không hardcode token hoặc mã phim.
+// PLT HY3 / S2 - ABYSS RESOLVER
+// Tìm stream từ redirect, HTML, JavaScript, iframe,
+// meta refresh và URL được nhúng trong trang Abyss.
 // ============================================================
 
 async function extractAbyssSoraStreams(
@@ -39908,7 +39911,6 @@ async function extractAbyssSoraStreams(
             continue;
         }
 
-        // Chỉ truy cập trang trung gian Abyss của PLT.
         if (
             parsedAbyss.protocol !== "https:" ||
             parsedAbyss.hostname !== "abyss.rophim12.com" ||
@@ -39928,9 +39930,10 @@ async function extractAbyssSoraStreams(
             const response = await axios.get(
                 abyssUrl,
                 {
-                    timeout: 12000,
+                    timeout: 10000,
                     maxRedirects: 5,
                     responseType: "text",
+                    validateStatus: () => true,
 
                     headers: {
                         "User-Agent":
@@ -39950,100 +39953,177 @@ async function extractAbyssSoraStreams(
             )
                 .replace(/\\\//g, "/")
                 .replace(/\\u002F/gi, "/")
-                .replace(/&amp;/gi, "&");
+                .replace(/\\u003A/gi, ":")
+                .replace(/\\x2f/gi, "/")
+                .replace(/\\x3a/gi, ":")
+                .replace(/&amp;/gi, "&")
+                .replace(/&#x2f;/gi, "/");
 
             const finalUrl =
                 response?.request?.res?.responseUrl ||
                 response?.request?.responseURL ||
+                response?.request?._redirectable?._currentUrl ||
                 abyssUrl;
+
+            console.log(
+                "[PHIMLONGTIENG] HY3 ABYSS RESPONSE:",
+                {
+                    status: response?.status,
+                    finalUrl,
+                    contentType:
+                        response?.headers?.["content-type"] || "",
+                    bodyLength: html.length
+                }
+            );
 
             const candidates = new Set();
 
-            // Trường hợp trang Abyss chuyển hướng thẳng đến HY3.
-            try {
-                const finalParsed = new URL(finalUrl);
+            const addCandidate = value => {
+                try {
+                    const url = new URL(
+                        decodeHtml(String(value || "").trim()),
+                        finalUrl
+                    );
 
-                if (
-                    finalParsed.protocol === "https:" &&
-                    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(
-                        finalParsed.hostname
-                    ) &&
-                    finalParsed.pathname.startsWith("/sora/")
-                ) {
-                    candidates.add(finalParsed.href);
-                }
-            } catch (_) {}
+                    if (
+                        url.protocol !== "https:"
+                    ) {
+                        return;
+                    }
 
-            // Trích URL HY3 được nhúng trong HTML hoặc JavaScript.
-            const soraRegex =
-                /https?:\/\/[a-z0-9-]+\.trycloudflare\.com\/sora\/[^"'<>\\\s]+/gi;
+                    const server =
+                        pltDetectServer(url.href, "");
+
+                    if (
+                        server === "HY3" ||
+                        server === "S2"
+                    ) {
+                        candidates.add(url.href);
+                    }
+                } catch (_) {}
+            };
+
+            // 1. URL cuối cùng sau redirect.
+            addCandidate(finalUrl);
+
+            // 2. Location header.
+            const location =
+                response?.headers?.location;
+
+            if (location) {
+                addCandidate(location);
+            }
+
+            // 3. HY3 URL tuyệt đối trong HTML / JavaScript.
+            const hy3Regex =
+                /https?:\/\/[a-z0-9-]+\.trycloudflare\.com\/sora\/[^"'<>\\\s`]+/gi;
 
             let match;
 
             while (
-                (match = soraRegex.exec(html)) !== null
+                (match = hy3Regex.exec(html)) !== null
             ) {
-                candidates.add(
-                    match[0].replace(
-                        /[);,'"]+$/g,
-                        ""
-                    )
+                addCandidate(match[0]);
+            }
+
+            // 4. S2 URL tuyệt đối.
+            const s2Regex =
+                /https?:\/\/[^"'<>\\\s`]+motchill59\.com\/pmm2\/[^"'<>\\\s`]+\.m3u8(?:\?[^"'<>\\\s`]*)?/gi;
+
+            while (
+                (match = s2Regex.exec(html)) !== null
+            ) {
+                addCandidate(match[0]);
+            }
+
+            // 5. S2 URL tương đối.
+            const relativeS2Regex =
+                /\/pmm2\/[^"'<>\\\s`]+\.m3u8(?:\?[^"'<>\\\s`]*)?/gi;
+
+            while (
+                (match = relativeS2Regex.exec(html)) !== null
+            ) {
+                addCandidate(
+                    new URL(
+                        match[0],
+                        "https://www.motchill59.com/"
+                    ).href
                 );
             }
 
-            // Một số trang nhúng URL trong iframe.
+            // 6. iframe / source.
             const iframeRegex =
                 /<(?:iframe|source)[^>]+(?:src|data-src)\s*=\s*(['"])(.*?)\1/gi;
 
             while (
                 (match = iframeRegex.exec(html)) !== null
             ) {
-                try {
-                    const iframeUrl = new URL(
-                        decodeHtml(match[2]),
-                        finalUrl
-                    );
-
-                    if (
-                        iframeUrl.protocol === "https:" &&
-                        /^[a-z0-9-]+\.trycloudflare\.com$/i.test(
-                            iframeUrl.hostname
-                        ) &&
-                        iframeUrl.pathname.startsWith("/sora/")
-                    ) {
-                        candidates.add(
-                            iframeUrl.href
-                        );
-                    }
-                } catch (_) {}
+                addCandidate(match[2]);
             }
 
+            // 7. Meta refresh.
+            const metaRegex =
+                /<meta[^>]+http-equiv\s*=\s*(['"])refresh\1[^>]+content\s*=\s*(['"])[^"']*url\s*=\s*([^"']+)\2/gi;
+
+            while (
+                (match = metaRegex.exec(html)) !== null
+            ) {
+                addCandidate(match[3]);
+            }
+
+            const candidateList =
+                Array.from(candidates);
+
             console.log(
-                "[PHIMLONGTIENG] HY3 CANDIDATES:",
-                Array.from(candidates)
+                "[PHIMLONGTIENG] HY3/S2 CANDIDATES:",
+                candidateList.map(url => ({
+                    url,
+                    server: pltDetectServer(url, "")
+                }))
             );
 
-            for (const candidate of candidates) {
+            for (const candidate of candidateList) {
                 if (seenStreams.has(candidate)) {
                     continue;
                 }
 
                 seenStreams.add(candidate);
 
+                const serverKey =
+                    pltDetectServer(candidate, "");
+
+                const streamReferer =
+                    serverKey === "S2"
+                        ? "https://www.motchill59.com/"
+                        : "https://abyss.rophim12.com/";
+
                 addStream(
                     candidate,
-                    `${labelPrefix} - HY3`,
-                    "https://abyss.rophim12.com/",
-                    "HY3"
+                    `${labelPrefix} - ${serverKey}`,
+                    streamReferer,
+                    serverKey
+                );
+            }
+
+            if (!candidateList.length) {
+                console.log(
+                    "[PHIMLONGTIENG] HY3/S2 NOT FOUND:",
+                    {
+                        status: response?.status,
+                        finalUrl,
+                        bodyPreview: html.slice(0, 1200)
+                    }
                 );
             }
 
         } catch (error) {
             console.log(
                 "[PHIMLONGTIENG] HY3 ABYSS ERROR:",
-                error?.response?.status ||
-                error?.message ||
-                error
+                {
+                    status: error?.response?.status,
+                    message:
+                        error?.message || String(error)
+                }
             );
         }
     }
