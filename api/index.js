@@ -28871,9 +28871,19 @@ const ANIMEHAY_BOOTSTRAP_DOMAINS = [
     "https://animehay14.site"
 ];
 
+// ============================================================
+// DOMAIN DISCOVERY CACHE
+// ============================================================
+
+const ANIMEHAY_DOMAIN_CACHE_TTL =
+    5 * 60 * 1000;
+
+let animeHayDomainListCache = [];
+let animeHayDomainListCacheAt = 0;
+
 let animeHayActiveDomain = null;
 let animeHayDirectoryActiveDomain = null;
-
+let animeHayActiveDomainAt = 0;
 
 // ============================================================
 // [PRV-ANIMEHAY.01] [PROVIDERS: ANIMEHAY] TEXT NORMALIZATION
@@ -39529,12 +39539,10 @@ title:
                     );
 
                 if (
-                    parsed.pathname
-                        .toLowerCase()
-                        .includes(
-                            "/play2.php"
-                        )
-                ) {
+    /\/play(?:2|5)\.php$/i.test(
+        parsed.pathname
+    )
+) {
 
                     const hash =
                         parsed.searchParams.get(
