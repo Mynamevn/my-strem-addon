@@ -53416,7 +53416,7 @@ button {
         );
 
         diagnosticsEl.textContent =
-            diagnostics.join("\n");
+    diagnostics.join("\\n");
     }
 
     function addLink(title, url) {
