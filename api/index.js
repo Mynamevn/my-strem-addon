@@ -37048,13 +37048,20 @@ if (identityMatchedCandidates.length > 0) {
             b.score - a.score || a.index - b.index
         );
 
-    
     // Trường hợp Onflix tự ánh xạ tên tiếng Anh sang tên tiếng Việt:
-    // chỉ chấp nhận khi có đúng một truy vấn, một kết quả,
-    // lý do từ chối duy nhất là title_mismatch và năm trùng tuyệt đối.
+    // Cho phép nhiều truy vấn nếu chúng đã được gộp thành
+    // đúng một ứng viên duy nhất theo URL.
+    //
+    // Vẫn yêu cầu:
+    // - Không có ứng viên fuzzy match.
+    // - Chỉ có một ứng viên duy nhất sau khi gộp.
+    // - Chỉ có một kết quả cần xác minh.
+    // - Lý do từ chối duy nhất là title_mismatch.
+    // - Năm phát hành trùng tuyệt đối.
+    // - URL thuộc trang phim Onflix.
+
     const uniqueExactYearCandidate =
         fallbackCandidates.length === 0 &&
-        onflixSearchTitles.length === 1 &&
         availableCandidates.length === 1 &&
         identityChecks.length === 1 &&
         identityChecks[0].validation.reason === "title_mismatch" &&
