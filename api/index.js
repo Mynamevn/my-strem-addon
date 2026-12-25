@@ -38477,7 +38477,43 @@ const supportTargetYear =
         }
 
         const streamHost =
-            streamUrl.hostname.toLowerCase();
+    streamUrl.hostname.toLowerCase();
+
+// =================================================
+// NHẬN DIỆN SERVER THEO URL STREAM THỰC TẾ
+// =================================================
+
+const isRophimS1 =
+    streamHost === "player.rophim12.com" &&
+    /^\/file\/play(?:\/|$)/i.test(streamUrl.pathname);
+
+const isMotchillS2 =
+    /^(?:www\.)?motchill\d+\.com$/i.test(streamHost) &&
+    /^\/pmm2(?:\/|$)/i.test(streamUrl.pathname);
+
+const isFbcdmS2 =
+    /^(?:www\.)?fbcdm\.net$/i.test(streamHost);
+
+const isTryCloudflareHY3 =
+    /(?:^|\.)trycloudflare\.com$/i.test(streamHost) &&
+    /^\/sora(?:\/|$)/i.test(streamUrl.pathname);
+
+const detectedServerLabel =
+    isRophimS1
+        ? "S1"
+        : (
+            isMotchillS2 || isFbcdmS2
+                ? "S2"
+                : (
+                    isTryCloudflareHY3
+                        ? "HY3"
+                        : null
+                )
+        );
+
+if (detectedServerLabel) {
+    sourceLabel = detectedServerLabel;
+}
 
         // Loại riêng Rophim S6 đã xác nhận không phát được.
         // Giữ nguyên Rophim S1 /file/play/.
@@ -38509,6 +38545,12 @@ const isRophimHost =
 const isFbcdmHost =
     /^(?:www\.)?fbcdm\.net$/i.test(streamHost);
 
+const isMotchillS2Host =
+    isMotchillS2;
+
+const isTryCloudflareSoraHost =
+    isTryCloudflareHY3;
+
 const isCloudbetaHost =
     /^api\.cloudbeta\.win$/i.test(streamHost);
 
@@ -38524,6 +38566,8 @@ const allowedHost =
     is8PhimHost ||
     isRophimHost ||
     isFbcdmHost ||
+    isMotchillS2Host ||
+    isTryCloudflareSoraHost ||
     isCloudbetaHost ||
     isCbPlayHost ||
     isByteTransformHost;
@@ -60629,8 +60673,16 @@ app.head(
     }
 );
 
-app.get(
-    "/phimlongtieng/hls",
+const isFbcdmHost =
+    /^(?:www\.)?fbcdm\.net$/i.test(hostname);
+
+const isMotchillS2Host =
+    /^(?:www\.)?motchill\d+\.com$/i.test(hostname) &&
+    /^\/pmm2(?:\/|$)/i.test(targetUrl.pathname);
+
+const isTryCloudflareSoraHost =
+    /(?:^|\.)trycloudflare\.com$/i.test(hostname) &&
+    /^\/sora(?:\/|$)/i.test(targetUrl.pathname);
     async (req, res) => {
 
         try {
@@ -60706,6 +60758,8 @@ const allowedHost =
     is8PhimHost ||
     isRophimHost ||
     isFbcdmHost ||
+    isMotchillS2Host ||
+    isTryCloudflareSoraHost ||
     isCloudbetaHost ||
     isCbPlayHost ||
     isByteTransformRequest;
@@ -61008,13 +61062,21 @@ if (isM3U8) {
                                 .toLowerCase();
 
   const childAllowed =
-     /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
-     /^www\.8phim1\.com$/i.test(childHost) ||
-     /^player\.rophim12\.com$/i.test(childHost) ||
-     /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
-     /^api\.cloudbeta\.win$/i.test(childHost) ||
-     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
-     isPltByteTransformUrl(absolute.href);
+    /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
+    /^www\.8phim1\.com$/i.test(childHost) ||
+    /^player\.rophim12\.com$/i.test(childHost) ||
+    /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
+    (
+        /^(?:www\.)?motchill\d+\.com$/i.test(childHost) &&
+        /^\/pmm2(?:\/|$)/i.test(absolute.pathname)
+    ) ||
+    (
+        /(?:^|\.)trycloudflare\.com$/i.test(childHost) &&
+        /^\/sora(?:\/|$)/i.test(absolute.pathname)
+    ) ||
+    /^api\.cloudbeta\.win$/i.test(childHost) ||
+    /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
+    isPltByteTransformUrl(absolute.href);
 
                         if (
                             !childAllowed
