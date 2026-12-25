@@ -38893,6 +38893,267 @@ title:
 
     }
 
+
+    // ============================================================
+    // PLT — RESOLVE PLAY2 / PLAY5 / ABYSS
+    // ============================================================
+
+    async function resolveAbyssSoraStreams(
+        abyssUrl,
+        referer,
+        labelPrefix = "HY3"
+    ) {
+        try {
+            const parsedAbyss = new URL(abyssUrl);
+
+            if (
+                parsedAbyss.hostname.toLowerCase() !==
+                "abyss.rophim12.com"
+            ) {
+                return;
+            }
+
+            console.log(
+                "[PHIMLONGTIENG] ABYSS FETCH:",
+                abyssUrl
+            );
+
+            const response = await get(
+                abyssUrl,
+                {
+                    Referer:
+                        referer ||
+                        selectedEpisode?.href ||
+                        directUrl + "/"
+                }
+            );
+
+            console.log(
+                "[PHIMLONGTIENG] ABYSS STATUS:",
+                {
+                    status: response.status,
+                    finalUrl: response.url || abyssUrl
+                }
+            );
+
+            if (
+                response.status &&
+                Number(response.status) >= 400
+            ) {
+                return;
+            }
+
+            const html = await response.text();
+
+            const finalUrl =
+                response.url || abyssUrl;
+
+            const candidates = new Set();
+
+            const addCandidate = value => {
+                let url = String(value || "")
+                    .replace(/\\\//g, "/")
+                    .replace(/&amp;/g, "&")
+                    .replace(/[)"';,]+$/g, "")
+                    .trim();
+
+                if (!url) return;
+
+                try {
+                    url = new URL(url, finalUrl).href;
+
+                    const parsed = new URL(url);
+
+                    const isSora =
+                        /(?:^|\.)trycloudflare\.com$/i.test(
+                            parsed.hostname
+                        ) &&
+                        /^\/sora(?:\/|$)/i.test(
+                            parsed.pathname
+                        );
+
+                    const isDirectM3u8 =
+                        /\.m3u8(?:[?#]|$)/i.test(url);
+
+                    if (isSora || isDirectM3u8) {
+                        candidates.add(url);
+                    }
+                } catch (_) {}
+            };
+
+            // Trường hợp Abyss chuyển hướng trực tiếp.
+            addCandidate(finalUrl);
+
+            // URL Sora nằm trực tiếp trong HTML hoặc JavaScript.
+            const patterns = [
+                /https?:\/\/[a-z0-9.-]+\.trycloudflare\.com\/sora\/[^"'<>\\\s]+/gi,
+                /https?:\\\/\\\/[a-z0-9.-]+\.trycloudflare\.com\\\/sora\\\/[^"'<>\\\s]+/gi,
+                /https?:\/\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi
+            ];
+
+            for (const regex of patterns) {
+                let match;
+
+                while (
+                    (match = regex.exec(html)) !== null
+                ) {
+                    addCandidate(match[0]);
+                }
+            }
+
+            // Các URL nằm trong iframe / data-url.
+            const attributeRegex =
+                /\b(?:src|data-src|data-url)\s*=\s*(['"])(.*?)\1/gi;
+
+            let attributeMatch;
+
+            while (
+                (attributeMatch =
+                    attributeRegex.exec(html)) !== null
+            ) {
+                addCandidate(
+                    decodeHtml(attributeMatch[2])
+                );
+            }
+
+            console.log(
+                "[PHIMLONGTIENG] ABYSS STREAM CANDIDATES:",
+                Array.from(candidates)
+            );
+
+            for (const streamUrl of candidates) {
+                addStream(
+                    streamUrl,
+                    `${labelPrefix} - Abyss`,
+                    finalUrl,
+                    "HY3"
+                );
+            }
+
+        } catch (error) {
+            console.log(
+                "[PHIMLONGTIENG] ABYSS ERROR:",
+                error?.message || error
+            );
+        }
+    }
+
+    async function resolvePltPlayerReference(
+        rawUrl,
+        baseUrl,
+        labelPrefix = "Direct"
+    ) {
+        try {
+            const absoluteUrl =
+                absUrl(rawUrl, baseUrl);
+
+            if (!absoluteUrl) return;
+
+            const parsed =
+                new URL(absoluteUrl);
+
+            const hostname =
+                parsed.hostname.toLowerCase();
+
+            // Abyss là trang trung gian, không phải stream cuối.
+            if (
+                hostname === "abyss.rophim12.com"
+            ) {
+                await resolveAbyssSoraStreams(
+                    absoluteUrl,
+                    baseUrl,
+                    labelPrefix
+                );
+
+                return;
+            }
+
+            // Hỗ trợ cả play2.php và play5.php.
+            if (
+                /\/play[25]\.php$/i.test(
+                    parsed.pathname
+                )
+            ) {
+                const hash =
+                    parsed.searchParams.get("hash");
+
+                if (!hash) {
+                    console.log(
+                        "[PHIMLONGTIENG] PLAY HASH MISSING:",
+                        absoluteUrl
+                    );
+
+                    return;
+                }
+
+                const decoded =
+                    decodeBase64Url(hash);
+
+                console.log(
+                    "[PHIMLONGTIENG] PLAY HASH DECODED:",
+                    {
+                        player: parsed.pathname,
+                        decoded
+                    }
+                );
+
+                if (!decoded) return;
+
+                const decodedUrl =
+                    absUrl(decoded, absoluteUrl);
+
+                if (!decodedUrl) return;
+
+                const decodedHost =
+                    new URL(decodedUrl).hostname.toLowerCase();
+
+                if (
+                    decodedHost === "abyss.rophim12.com"
+                ) {
+                    await resolveAbyssSoraStreams(
+                        decodedUrl,
+                        absoluteUrl,
+                        labelPrefix
+                    );
+
+                    return;
+                }
+
+                await resolvePltPlayerReference(
+                    decodedUrl,
+                    absoluteUrl,
+                    labelPrefix
+                );
+
+                return;
+            }
+
+            // URL Sora trực tiếp.
+            const isSora =
+                /(?:^|\.)trycloudflare\.com$/i.test(hostname) &&
+                /^\/sora(?:\/|$)/i.test(parsed.pathname);
+
+            // URL M3U8 trực tiếp.
+            const isM3u8 =
+                /\.m3u8(?:[?#]|$)/i.test(absoluteUrl);
+
+            if (isSora || isM3u8) {
+                addStream(
+                    absoluteUrl,
+                    `${labelPrefix} - Direct`,
+                    baseUrl,
+                    isSora ? "HY3" : labelPrefix
+                );
+            }
+
+        } catch (error) {
+            console.log(
+                "[PHIMLONGTIENG] PLAYER REFERENCE ERROR:",
+                error?.message || error
+            );
+        }
+    }
+
     // ============================================================
     // 7. ENCRYPTED JSON
     // ============================================================
@@ -38992,118 +39253,42 @@ title:
     // 8. PLAY2
     // ============================================================
 
-    function extractPlay2Streams(
+    
+    async function extractPlay2Streams(
         html,
         baseUrl,
         labelPrefix = "PLAY2"
     ) {
-
-        const found = [];
+        const found = new Set();
 
         const regex =
-            /https?:\/\/[^"'<>\\\s]+\/play2\.php\?[^"'<>\\\s]+/gi;
+            /https?:\/\/[^"'<>\\\s]+\/play[25]\.php\?[^"'<>\\\s]+/gi;
 
-        let m;
+        let match;
 
         while (
-            (m = regex.exec(html)) !== null
+            (match = regex.exec(html)) !== null
         ) {
+            const url = decodeHtml(match[0])
+                .replace(/[)"';,]+$/g, "");
 
-            let url =
-                decodeHtml(
-                    m[0]
-                );
-
-            url =
-                url.replace(
-                    /[)"';,]+$/g,
-                    ""
-                );
-
-            if (
-                !found.includes(url)
-            ) {
-
-                found.push(
-                    url
-                );
-
-            }
-
+            found.add(url);
         }
 
         console.log(
-            `[PHIMLONGTIENG] ${labelPrefix} play2 count:`,
-            found.length
+            `[PHIMLONGTIENG] ${labelPrefix} play2/play5 count:`,
+            found.size
         );
 
-        for (
-            const play2Url
-            of found
-        ) {
-
-            try {
-
-                const parsed =
-                    new URL(
-                        play2Url
-                    );
-
-                const hash =
-                    parsed.searchParams.get(
-                        "hash"
-                    );
-
-                if (!hash) {
-
-                    console.log(
-                        "[PHIMLONGTIENG] play2 WITHOUT hash:",
-                        play2Url
-                    );
-
-                    continue;
-
-                }
-
-                const decoded =
-                    decodeBase64Url(
-                        hash
-                    );
-
-                console.log(
-                    "[PHIMLONGTIENG] play2 decoded:",
-                    decoded
-                );
-
-                if (
-                    decoded &&
-                    /^https?:\/\//i.test(
-                        decoded
-                    )
-                ) {
-
-                    addStream(
-                        decoded,
-                        `${labelPrefix} - Direct`,
-                        baseUrl,
-                        labelPrefix
-                    );
-
-                }
-
-            } catch (e) {
-
-                console.log(
-                    "[PHIMLONGTIENG] play2 parse error:",
-                    e.message
-                );
-
-            }
-
+        for (const playerUrl of found) {
+            await resolvePltPlayerReference(
+                playerUrl,
+                baseUrl,
+                labelPrefix
+            );
         }
 
-        return found;
-
+        return Array.from(found);
     }
 
     // ============================================================
@@ -39193,253 +39378,91 @@ title:
     // 10. VB PLAYER
     // ============================================================
 
-    function extractVBPlayers(
+    
+    async function extractVBPlayers(
         html,
         baseUrl
     ) {
-
-        const players = [];
+        const players = new Set();
 
         const regex =
             /vb_load_player\s*\(\s*this\s*,\s*(['"])(.*?)\1\s*\)/gi;
 
-        let m;
+        let match;
 
         while (
-            (m = regex.exec(html)) !== null
+            (match = regex.exec(html)) !== null
         ) {
+            const raw = decodeHtml(
+                match[2]
+            ).trim();
 
-            const raw =
-                decodeHtml(
-                    m[2]
-                ).trim();
-
-            if (
-                !players.includes(raw)
-            ) {
-
-                players.push(
-                    raw
-                );
-
+            if (raw) {
+                players.add(raw);
             }
-
         }
 
         console.log(
-            "[PHIMLONGTIENG] vb_load_player explicit URLs:",
-            players
+            "[PHIMLONGTIENG] vb_load_player URLs:",
+            Array.from(players)
         );
 
-        for (
-            const raw
-            of players
-        ) {
-
-            const url =
-                absUrl(
-                    raw,
-                    baseUrl
-                );
-
-            if (!url) {
-                continue;
-            }
-
-            console.log(
-                "[PHIMLONGTIENG] VB PLAYER:",
-                url
+        for (const raw of players) {
+            await resolvePltPlayerReference(
+                raw,
+                baseUrl,
+                "VB"
             );
-
-            try {
-
-                const parsed =
-                    new URL(
-                        url
-                    );
-
-                if (
-                    parsed.pathname
-                        .toLowerCase()
-                        .includes(
-                            "/play2.php"
-                        )
-                ) {
-
-                    const hash =
-                        parsed.searchParams.get(
-                            "hash"
-                        );
-
-                    if (hash) {
-
-                        const decoded =
-                            decodeBase64Url(
-                                hash
-                            );
-
-                        console.log(
-                            "[PHIMLONGTIENG] VB play2 decoded:",
-                            decoded
-                        );
-
-                        if (
-                            decoded &&
-                            /^https?:\/\//i.test(
-                                decoded
-                            )
-                        ) {
-
-                            addStream(
-                                decoded,
-                                "VB - Direct M3U8",
-                                baseUrl,
-                                "S1/S2"
-                            );
-
-                        }
-
-                    }
-
-                }
-
-            } catch (_) {}
-
-            if (
-                /\.m3u8(?:[?#]|$)/i.test(
-                    url
-                )
-            ) {
-
-                addStream(
-                    url,
-                    "VB - M3U8",
-                    baseUrl,
-                    "VB"
-                );
-
-            }
-
         }
 
-        return players;
-
+        return Array.from(players);
     }
+
 
     // ============================================================
     // 11. DATA URL
     // ============================================================
 
-    function extractDataUrls(
+    
+    async function extractDataUrls(
         html,
         baseUrl
     ) {
-
-        const urls = [];
+        const urls = new Set();
 
         const regex =
             /\bdata-url\s*=\s*(['"])(.*?)\1/gi;
 
-        let m;
+        let match;
 
         while (
-            (m = regex.exec(html)) !== null
+            (match = regex.exec(html)) !== null
         ) {
+            const raw = decodeHtml(
+                match[2]
+            ).trim();
 
-            const raw =
-                decodeHtml(
-                    m[2]
-                ).trim();
-
-            if (
-                !urls.includes(raw)
-            ) {
-
-                urls.push(
-                    raw
-                );
-
+            if (raw) {
+                urls.add(raw);
             }
-
         }
 
         console.log(
             "[PHIMLONGTIENG] data-url:",
-            urls
+            Array.from(urls)
         );
 
-        for (
-            const raw
-            of urls
-        ) {
-
-            const url =
-                absUrl(
-                    raw,
-                    baseUrl
-                );
-
-            if (!url) {
-                continue;
-            }
-
-            try {
-
-                const parsed =
-                    new URL(
-                        url
-                    );
-
-                if (
-                    parsed.pathname
-                        .toLowerCase()
-                        .includes(
-                            "/play2.php"
-                        )
-                ) {
-
-                    const hash =
-                        parsed.searchParams.get(
-                            "hash"
-                        );
-
-                    if (hash) {
-
-                        const decoded =
-                            decodeBase64Url(
-                                hash
-                            );
-
-                        console.log(
-                            "[PHIMLONGTIENG] data-url decoded:",
-                            decoded
-                        );
-
-                        if (
-                            decoded &&
-                            /^https?:\/\//i.test(
-                                decoded
-                            )
-                        ) {
-
-                            addStream(
-                                decoded,
-                                "Server - Direct M3U8",
-                                baseUrl,
-                                "S2"
-                            );
-
-                        }
-
-                    }
-
-                }
-
-            } catch (_) {}
-
+        for (const raw of urls) {
+            await resolvePltPlayerReference(
+                raw,
+                baseUrl,
+                "DATA URL"
+            );
         }
 
+        return Array.from(urls);
     }
+
 
     // ============================================================
     // 12. SUPPORT CONTEXT HELPERS
@@ -42159,10 +42182,10 @@ for (
     }
 
     playerUrl =
-        absUrl(
-            playerUrl,
-            directUrl
-        );
+    absUrl(
+        playerUrl,
+        selectedEpisode.href || directUrl
+    );
 
     console.log(
         "[PHIMLONGTIENG] PLAYER URL:",
@@ -42328,31 +42351,31 @@ for (
     // 20.5. S2 / DEFAULT PLAYER
     // ======================================================
 
-    extractPlay2Streams(
-        playerHtml,
-        playerFinalUrl,
-        streamPrefix
-    );
+    await extractPlay2Streams(
+    playerHtml,
+    playerFinalUrl,
+    streamPrefix
+);
 
 
     // ======================================================
     // 20.6. VB LOAD PLAYER
     // ======================================================
 
-    extractVBPlayers(
-        playerHtml,
-        playerFinalUrl
-    );
+    await extractVBPlayers(
+    playerHtml,
+    playerFinalUrl
+);
 
 
     // ======================================================
     // 20.7. DATA URL
     // ======================================================
 
-    extractDataUrls(
-        playerHtml,
-        playerFinalUrl
-    );
+    await extractDataUrls(
+    playerHtml,
+    playerFinalUrl
+);
 
 
     // ======================================================
