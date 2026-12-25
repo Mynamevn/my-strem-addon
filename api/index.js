@@ -52255,6 +52255,49 @@ console.log(
     nguoncClientUrl
 );
 
+
+// =====================================================
+// [ANIMEHAY CLIENT] INDEPENDENT CLIENT STREAM
+// =====================================================
+
+const animeHayClientUrl =
+    "https://my-strem-addon.vercel.app/animehay-client" +
+    "?title=" +
+    encodeURIComponent(movieName || "") +
+    "&year=" +
+    encodeURIComponent(movieYear || 0) +
+    "&imdb=" +
+    encodeURIComponent(
+        universalTitleIdentity?.imdbId || ""
+    );
+
+const animeHayClientStream =
+    animeProvidersEnabled
+        ? {
+            name:
+                "🧪 [AnimeHay] Browser Client Test",
+
+            title:
+                "AnimeHay Client - " +
+                movieName,
+
+            externalUrl:
+                animeHayClientUrl,
+
+            widgetPlayer:
+                animeHayClientUrl,
+
+            widgetPlayerStates: [
+                "replaceplayer"
+            ]
+        }
+        : null;
+
+console.log(
+    "[ANIMEHAY CLIENT] TEST URL:",
+    animeHayClientUrl
+);
+
 // =====================================================
 // [STREMIO-089] [PROVIDERS: ALL] STREAM RESULT AGGREGATION
 // =====================================================
@@ -52377,6 +52420,7 @@ console.log(
     })
 );
 
+
 const directStreams = [
 
     ...nguonc,
@@ -52392,9 +52436,14 @@ const directStreams = [
 
     ...onflix,
 
-    nguoncClientStream
+    nguoncClientStream,
+
+    ...(animeHayClientStream
+        ? [animeHayClientStream]
+        : [])
 
 ];
+
 
 // =====================================================
 // 12. FALLBACK CHUNG
@@ -53212,6 +53261,365 @@ app.get(
                     "Unable to resolve current PhimLongTieng domain."
                 );
         }
+    }
+);
+
+// ============================================================
+// [ROUTE-ANIMEHAY-CLIENT] [PROVIDERS: ANIMEHAY]
+// INDEPENDENT BROWSER-SIDE SEARCH CLIENT
+// ============================================================
+
+app.get(
+    "/animehay-client",
+    function (req, res) {
+
+        const title =
+            String(req.query.title || "").trim();
+
+        if (!title) {
+            return res
+                .status(400)
+                .send("Missing AnimeHay title");
+        }
+
+        const safeTitle =
+            JSON.stringify(title)
+                .replace(/</g, "\\u003c");
+
+        res.setHeader(
+            "Content-Type",
+            "text/html; charset=utf-8"
+        );
+
+        res.setHeader(
+            "Cache-Control",
+            "no-store"
+        );
+
+        res.send(`
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>AnimeHay Client</title>
+
+<style>
+html, body {
+    margin: 0;
+    padding: 0;
+    min-height: 100%;
+    background: #101010;
+    color: #fff;
+    font-family: Arial, sans-serif;
+}
+
+main {
+    max-width: 760px;
+    margin: 30px auto;
+    padding: 20px;
+}
+
+h2 {
+    color: #f5c542;
+}
+
+#status {
+    padding: 14px;
+    background: #222;
+    border-radius: 8px;
+    white-space: pre-wrap;
+    line-height: 1.6;
+}
+
+.result {
+    display: block;
+    margin-top: 12px;
+    padding: 14px;
+    background: #252525;
+    border-radius: 8px;
+    color: #fff;
+    text-decoration: none;
+}
+
+.result:hover {
+    background: #383838;
+}
+
+button {
+    padding: 12px 18px;
+    margin: 12px 8px 0 0;
+    border: 0;
+    border-radius: 6px;
+    cursor: pointer;
+}
+
+#diagnostics {
+    margin-top: 20px;
+    color: #aaa;
+    font-size: 13px;
+    white-space: pre-wrap;
+}
+</style>
+</head>
+
+<body>
+<main>
+
+<h2>AnimeHay Client thử nghiệm</h2>
+
+<div id="status">
+Đang kiểm tra khả năng truy cập AnimeHay từ trình duyệt...
+</div>
+
+<div id="results"></div>
+
+<div id="diagnostics"></div>
+
+</main>
+
+<script>
+(function () {
+
+    const TITLE = ${safeTitle};
+
+    const DOMAINS = [
+        "https://animehay18.site",
+        "https://animehay19.site",
+        "https://animehay20.site",
+        "https://animehay21.site"
+    ];
+
+    const statusEl =
+        document.getElementById("status");
+
+    const resultsEl =
+        document.getElementById("results");
+
+    const diagnosticsEl =
+        document.getElementById("diagnostics");
+
+    const diagnostics = [];
+
+    function log(message, data) {
+
+        const line =
+            message +
+            (
+                data !== undefined
+                    ? " " + JSON.stringify(data)
+                    : ""
+            );
+
+        diagnostics.push(line);
+
+        console.log(
+            "[ANIMEHAY CLIENT]",
+            message,
+            data || ""
+        );
+
+        diagnosticsEl.textContent =
+            diagnostics.join("\n");
+    }
+
+    function addLink(title, url) {
+
+        const link =
+            document.createElement("a");
+
+        link.className = "result";
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.textContent = title;
+
+        resultsEl.appendChild(link);
+    }
+
+    async function testDomain(domain) {
+
+        const searchUrls = [
+            domain +
+                "/tim-kiem?keyword=" +
+                encodeURIComponent(TITLE),
+
+            domain +
+                "/tim-kiem/" +
+                encodeURIComponent(
+                    TITLE
+                        .normalize("NFD")
+                        .replace(/[\\u0300-\\u036f]/g, "")
+                        .toLowerCase()
+                        .replace(/[^a-z0-9]+/g, "-")
+                        .replace(/^-+|-+$/g, "")
+                )
+        ];
+
+        for (const url of searchUrls) {
+
+            log("FETCH START:", url);
+
+            try {
+
+                const response = await fetch(
+                    url,
+                    {
+                        method: "GET",
+                        mode: "cors",
+                        credentials: "include",
+                        redirect: "follow",
+                        cache: "no-store"
+                    }
+                );
+
+                log("FETCH RESPONSE:", {
+                    requestedUrl: url,
+                    status: response.status,
+                    finalUrl: response.url,
+                    ok: response.ok
+                });
+
+                if (!response.ok) {
+                    continue;
+                }
+
+                const html =
+                    await response.text();
+
+                log("HTML RECEIVED:", {
+                    length: html.length,
+                    preview: html.substring(0, 120)
+                });
+
+                const doc =
+                    new DOMParser().parseFromString(
+                        html,
+                        "text/html"
+                    );
+
+                const anchors =
+                    Array.from(
+                        doc.querySelectorAll("a[href]")
+                    );
+
+                let count = 0;
+
+                for (const anchor of anchors) {
+
+                    let target;
+
+                    try {
+                        target = new URL(
+                            anchor.getAttribute("href"),
+                            response.url
+                        );
+                    } catch (_) {
+                        continue;
+                    }
+
+                    if (
+                        !/animehay/i.test(target.hostname) ||
+                        !/\\/thong-tin-phim\\//i.test(
+                            target.pathname
+                        )
+                    ) {
+                        continue;
+                    }
+
+                    const name =
+                        anchor.getAttribute("title") ||
+                        anchor.querySelector("img")?.alt ||
+                        anchor.textContent.trim() ||
+                        "AnimeHay result";
+
+                    addLink(
+                        name,
+                        target.href
+                    );
+
+                    count++;
+                }
+
+                log("SEARCH PARSED:", {
+                    domain,
+                    candidates: count
+                });
+
+                if (count > 0) {
+
+                    statusEl.textContent =
+                        "Đọc được trang tìm kiếm AnimeHay. " +
+                        "Đã tìm thấy " +
+                        count +
+                        " kết quả. Chọn kết quả để mở trang phim.";
+
+                    return true;
+                }
+
+                if (html.length > 0) {
+
+                    statusEl.textContent =
+                        "Đã đọc được HTML nhưng chưa tìm thấy " +
+                        "liên kết trang phim theo cấu trúc hiện tại.";
+
+                    return true;
+                }
+
+            } catch (error) {
+
+                log("FETCH ERROR:", {
+                    url,
+                    message: error?.message || String(error)
+                });
+            }
+        }
+
+        return false;
+    }
+
+    async function start() {
+
+        statusEl.textContent =
+            "Đang kiểm tra: " + TITLE;
+
+        for (const domain of DOMAINS) {
+
+            const success =
+                await testDomain(domain);
+
+            if (success) {
+                return;
+            }
+        }
+
+        statusEl.textContent =
+            "Trình duyệt không đọc được nội dung tìm kiếm " +
+            "AnimeHay qua fetch. Có thể request bị CORS hoặc " +
+            "Cloudflare chặn. Hãy dùng liên kết bên dưới để " +
+            "kiểm tra trang AnimeHay trực tiếp.";
+
+        for (const domain of DOMAINS) {
+
+            addLink(
+                "Mở AnimeHay: " + domain,
+                domain +
+                    "/tim-kiem?keyword=" +
+                    encodeURIComponent(TITLE)
+            );
+        }
+
+        log("ALL DOMAINS FAILED");
+    }
+
+    start();
+
+})();
+</script>
+
+</body>
+</html>
+        `);
     }
 );
 
