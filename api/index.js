@@ -52265,11 +52265,7 @@ const animeHayClientUrl =
     "?title=" +
     encodeURIComponent(movieName || "") +
     "&year=" +
-    encodeURIComponent(movieYear || 0) +
-    "&imdb=" +
-    encodeURIComponent(
-        universalTitleIdentity?.imdbId || ""
-    );
+    encodeURIComponent(movieYear || 0);
 
 const animeHayClientStream =
     animeProvidersEnabled
