@@ -30881,7 +30881,10 @@ function animeHayExtractPlayableUrls(
                 ) ||
                 lower.includes(
                     "/hls/"
-                )
+                ) ||
+lower.includes(
+    "/sora/"
+)
             )
         ) {
 
@@ -32283,7 +32286,8 @@ async function animeHayLoadLinks(
                         const trustedHost =
     /(^|\.)vipah06\.xyz$/i.test(hostname) ||
     /(^|\.)ahay\.video$/i.test(hostname) ||
-    /(^|\.)ahay\.stream$/i.test(hostname);
+    /(^|\.)ahay\.stream$/i.test(hostname) ||
+    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(hostname);
 
                         if (
                             parsedServerUrl.protocol !== "https:" ||
@@ -32326,12 +32330,22 @@ async function animeHayLoadLinks(
 
                     const resolveStartedAt = Date.now();
 
-const links = await animeHayExtractVideoUrls(
-    server.url,
-    {
-        timeout: 2200
-    }
-);
+const links =
+    /\/sora\//i.test(server.url)
+        ? [
+            {
+                url: server.url,
+                referer: server.url,
+                quality: 0,
+                isM3u8: true
+            }
+        ]
+        : await animeHayExtractVideoUrls(
+            server.url,
+            {
+                timeout: 8000
+            }
+        );
 
 console.log(
     "[ANIMEHAY] SERVER RESOLVE RESULT:",
@@ -32378,9 +32392,14 @@ return {
                     }
 
                     links.push({
-                        ...item,
-                        referer: item.referer || server.url
-                    });
+    ...item,
+
+    serverName:
+        server.name || "AnimeHay",
+
+    referer:
+        item.referer || server.url
+});
                 }
             }
         }
@@ -32663,16 +32682,16 @@ return {
         // =================================================
 
         const uniqueLinks =
-            [
-                ...new Map(
-                    links.map(
-                        link => [
-                            link.url,
-                            link
-                        ]
-                    )
-                ).values()
-            ];
+    [
+        ...new Map(
+            links.map(
+                link => [
+                    `${link.serverName || "AnimeHay"}|${link.url}`,
+                    link
+                ]
+            )
+        ).values()
+    ];
 
 
         console.log(
@@ -32734,6 +32753,10 @@ return {
             const originalUrl =
                 link.url;
 
+const serverLabel =
+    String(
+        link.serverName || "AnimeHay"
+    ).trim();
 
             const sourceReferer =
                 link.referer ||
@@ -32776,13 +32799,13 @@ return {
                             0,
 
                         title:
-                            "AnimeHay",
+    `AnimeHay - ${serverLabel}`,
 
-                        name:
-                            "AnimeHay",
+name:
+    `AnimeHay - ${serverLabel}`,
 
-                        serverName:
-                            "AnimeHay",
+serverName:
+    serverLabel,
 
                         referer:
                             sourceReferer,
@@ -32822,7 +32845,7 @@ return {
                         behaviorHints: {
 
                             bingeGroup:
-                                "animehay",
+    `animehay-${serverLabel.toLowerCase()}`,
 
                             notWebReady:
                                 false
@@ -38839,6 +38862,16 @@ const isCloudbetaHost =
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(streamHost);
 
+// PLT S2: chỉ cho phép đúng đường dẫn pmm2.
+const isMotchillPmmHost =
+    /^www\.motchill59\.com$/i.test(streamHost) &&
+    /^\/pmm2\//i.test(streamUrl.pathname);
+
+// PLT HY3: chỉ cho phép đường dẫn sora trên trycloudflare.
+const isTryCloudflareSoraHost =
+    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(streamHost) &&
+    /^\/sora\//i.test(streamUrl.pathname);
+
 // CDN được CloudStream PhimLongTieng hỗ trợ.
 const isByteTransformHost =
     isPltByteTransformUrl(streamUrl.href);
@@ -38850,6 +38883,8 @@ const allowedHost =
     isFbcdmHost ||
     isCloudbetaHost ||
     isCbPlayHost ||
+    isMotchillPmmHost ||
+    isTryCloudflareSoraHost ||
     isByteTransformHost;
 
 if (!allowedHost) {
@@ -38877,11 +38912,17 @@ if (isCbPlayHost) {
             ? "https://play.cbplay.live/"
             : "https://play.cbplay.cc/";
 
+} else if (isTryCloudflareSoraHost) {
+
+    streamReferer =
+        "https://abyss.rophim12.com/";
+
 } else if (
     is1PhimHost ||
     is8PhimHost ||
     isRophimHost ||
-    isCloudbetaHost
+    isCloudbetaHost ||
+    isMotchillPmmHost
 ) {
 
     streamReferer =
@@ -38894,13 +38935,16 @@ if (isCbPlayHost) {
 
 }
 
-
 // =================================================
 // GIỮ REFERER GỐC KHI ĐƯA QUA PROXY
 // =================================================
 
 const effectiveReferer =
-    isCbPlayHost
+    (
+        isCbPlayHost ||
+        isMotchillPmmHost ||
+        isTryCloudflareSoraHost
+    )
         ? streamReferer
         : (
             referer ||
@@ -39400,11 +39444,16 @@ title:
 
         const patterns = [
 
-            /https?:\/\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi,
+    // M3U8 tuyệt đối.
+    /https?:\/\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi,
 
-            /https?:\\\/\\\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi
+    // M3U8 có dấu / được escape trong JavaScript.
+    /https?:\\\/\\\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi,
 
-        ];
+    // S2: URL tương đối của motchill59.
+    /\/pmm2\/[^"'<>\\\s]+\.m3u8(?:\?[^"'<>\\\s]*)?/gi
+
+];
 
         for (
             const regex
@@ -39418,19 +39467,33 @@ title:
             ) {
 
                 let url =
-                    m[0]
-                        .replace(
-                            /\\\//g,
-                            "/"
-                        )
-                        .replace(
-                            /\\u0026/g,
-                            "&"
-                        )
-                        .replace(
-                            /[)"';,]+$/g,
-                            ""
-                        );
+    m[0]
+        .replace(
+            /\\\//g,
+            "/"
+        )
+        .replace(
+            /\\u0026/gi,
+            "&"
+        )
+        .replace(
+            /&amp;/gi,
+            "&"
+        )
+        .replace(
+            /[)"';,]+$/g,
+            ""
+        );
+
+// S2 có thể được nhúng dưới dạng đường dẫn tương đối.
+if (
+    url.startsWith("/pmm2/")
+) {
+    url = new URL(
+        url,
+        "https://www.motchill59.com"
+    ).href;
+}
 
                 if (
                     !found.includes(url)
@@ -39456,12 +39519,32 @@ title:
             of found
         ) {
 
-            addStream(
-                url,
-                `${label} - M3U8`,
-                baseUrl,
-                label
-            );
+            let detectedServer = label;
+
+try {
+    const parsed = new URL(url);
+
+    if (
+        parsed.hostname === "www.motchill59.com" &&
+        parsed.pathname.startsWith("/pmm2/")
+    ) {
+        detectedServer = "S2";
+    } else if (
+        /^[a-z0-9-]+\.trycloudflare\.com$/i.test(
+            parsed.hostname
+        ) &&
+        parsed.pathname.startsWith("/sora/")
+    ) {
+        detectedServer = "HY3";
+    }
+} catch (_) {}
+
+addStream(
+    url,
+    `${label} - ${detectedServer}`,
+    baseUrl,
+    detectedServer
+);
 
         }
 
@@ -39569,11 +39652,11 @@ title:
                         ) {
 
                             addStream(
-                                decoded,
-                                "VB - Direct M3U8",
-                                baseUrl,
-                                "S1/S2"
-                            );
+    decoded,
+    "VB - S1 Direct M3U8",
+    baseUrl,
+    "S1"
+);
 
                         }
 
@@ -39710,7 +39793,7 @@ title:
                         }
 
                     }
-
+                            return urls;
                 }
 
             } catch (_) {}
@@ -39718,6 +39801,179 @@ title:
         }
 
     }
+
+// ============================================================
+// PLT HY3 - ABYSS RESOLVER
+// Lấy URL trycloudflare /sora/ động từ trang Abyss.
+// Không hardcode token hoặc mã phim.
+// ============================================================
+
+async function extractAbyssSoraStreams(
+    dataUrls,
+    baseUrl,
+    labelPrefix = "PLT"
+) {
+    const seenAbyss = new Set();
+    const seenStreams = new Set();
+
+    for (const raw of dataUrls || []) {
+        const abyssUrl = absUrl(
+            raw,
+            baseUrl
+        );
+
+        if (!abyssUrl) {
+            continue;
+        }
+
+        let parsedAbyss;
+
+        try {
+            parsedAbyss = new URL(abyssUrl);
+        } catch (_) {
+            continue;
+        }
+
+        // Chỉ truy cập trang trung gian Abyss của PLT.
+        if (
+            parsedAbyss.protocol !== "https:" ||
+            parsedAbyss.hostname !== "abyss.rophim12.com" ||
+            seenAbyss.has(abyssUrl)
+        ) {
+            continue;
+        }
+
+        seenAbyss.add(abyssUrl);
+
+        try {
+            console.log(
+                "[PHIMLONGTIENG] HY3 ABYSS FETCH:",
+                abyssUrl
+            );
+
+            const response = await axios.get(
+                abyssUrl,
+                {
+                    timeout: 12000,
+                    maxRedirects: 5,
+                    responseType: "text",
+
+                    headers: {
+                        "User-Agent":
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                            "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                            "Chrome/131.0.0.0 Safari/537.36",
+
+                        "Referer":
+                            baseUrl ||
+                            "https://www.baprang3.com/"
+                    }
+                }
+            );
+
+            const html = String(
+                response?.data || ""
+            )
+                .replace(/\\\//g, "/")
+                .replace(/\\u002F/gi, "/")
+                .replace(/&amp;/gi, "&");
+
+            const finalUrl =
+                response?.request?.res?.responseUrl ||
+                response?.request?.responseURL ||
+                abyssUrl;
+
+            const candidates = new Set();
+
+            // Trường hợp trang Abyss chuyển hướng thẳng đến HY3.
+            try {
+                const finalParsed = new URL(finalUrl);
+
+                if (
+                    finalParsed.protocol === "https:" &&
+                    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(
+                        finalParsed.hostname
+                    ) &&
+                    finalParsed.pathname.startsWith("/sora/")
+                ) {
+                    candidates.add(finalParsed.href);
+                }
+            } catch (_) {}
+
+            // Trích URL HY3 được nhúng trong HTML hoặc JavaScript.
+            const soraRegex =
+                /https?:\/\/[a-z0-9-]+\.trycloudflare\.com\/sora\/[^"'<>\\\s]+/gi;
+
+            let match;
+
+            while (
+                (match = soraRegex.exec(html)) !== null
+            ) {
+                candidates.add(
+                    match[0].replace(
+                        /[);,'"]+$/g,
+                        ""
+                    )
+                );
+            }
+
+            // Một số trang nhúng URL trong iframe.
+            const iframeRegex =
+                /<(?:iframe|source)[^>]+(?:src|data-src)\s*=\s*(['"])(.*?)\1/gi;
+
+            while (
+                (match = iframeRegex.exec(html)) !== null
+            ) {
+                try {
+                    const iframeUrl = new URL(
+                        decodeHtml(match[2]),
+                        finalUrl
+                    );
+
+                    if (
+                        iframeUrl.protocol === "https:" &&
+                        /^[a-z0-9-]+\.trycloudflare\.com$/i.test(
+                            iframeUrl.hostname
+                        ) &&
+                        iframeUrl.pathname.startsWith("/sora/")
+                    ) {
+                        candidates.add(
+                            iframeUrl.href
+                        );
+                    }
+                } catch (_) {}
+            }
+
+            console.log(
+                "[PHIMLONGTIENG] HY3 CANDIDATES:",
+                Array.from(candidates)
+            );
+
+            for (const candidate of candidates) {
+                if (seenStreams.has(candidate)) {
+                    continue;
+                }
+
+                seenStreams.add(candidate);
+
+                addStream(
+                    candidate,
+                    `${labelPrefix} - HY3`,
+                    "https://abyss.rophim12.com/",
+                    "HY3"
+                );
+            }
+
+        } catch (error) {
+            console.log(
+                "[PHIMLONGTIENG] HY3 ABYSS ERROR:",
+                error?.response?.status ||
+                error?.message ||
+                error
+            );
+        }
+    }
+}
 
     // ============================================================
     // 12. SUPPORT CONTEXT HELPERS
@@ -42648,10 +42904,16 @@ for (
     // 20.7. DATA URL
     // ======================================================
 
-    extractDataUrls(
-        playerHtml,
-        playerFinalUrl
-    );
+    const pltDataUrls = extractDataUrls(
+    playerHtml,
+    playerFinalUrl
+);
+
+await extractAbyssSoraStreams(
+    pltDataUrls,
+    playerFinalUrl,
+    streamPrefix
+);
 
 
     // ======================================================
@@ -59789,7 +60051,7 @@ const ANIMEHAY_PROXY_BASE =
     "https://my-strem-addon.vercel.app";
 
 const ANIMEHAY_STREAM_HOST_REGEX =
-    /^[a-z0-9-]+\.vipah06\.xyz$/i;
+    /^(?:(?:[a-z0-9-]+\.)*(?:vipah06\.xyz|ahay\.video|ahay\.stream)|[a-z0-9-]+\.trycloudflare\.com)$/i;
 
 
 // =====================================================
@@ -61178,6 +61440,14 @@ const isCloudbetaHost =
 const isCbPlayHost =
     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(hostname);
 
+const isMotchillPmmHost =
+    /^www\.motchill59\.com$/i.test(hostname) &&
+    /^\/pmm2\//i.test(targetUrl.pathname);
+
+const isTryCloudflareSoraHost =
+    /^[a-z0-9-]+\.trycloudflare\.com$/i.test(hostname) &&
+    /^\/sora\//i.test(targetUrl.pathname);
+
 // Nhận diện CDN cần byte alignment.
 const isByteTransformRequest =
     isPltByteTransformUrl(targetUrl.href);
@@ -61189,6 +61459,8 @@ const allowedHost =
     isFbcdmHost ||
     isCloudbetaHost ||
     isCbPlayHost ||
+    isMotchillPmmHost ||
+    isTryCloudflareSoraHost ||
     isByteTransformRequest;
 
             if (!allowedHost) {
@@ -61488,14 +61760,25 @@ if (isM3U8) {
                             absolute.hostname
                                 .toLowerCase();
 
-  const childAllowed =
-     /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
-     /^www\.8phim1\.com$/i.test(childHost) ||
-     /^player\.rophim12\.com$/i.test(childHost) ||
-     /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
-     /^api\.cloudbeta\.win$/i.test(childHost) ||
-     /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
-     isPltByteTransformUrl(absolute.href);
+const childAllowed =
+    /^(?:www\.)?1phim\d+\.com$/i.test(childHost) ||
+    /^www\.8phim1\.com$/i.test(childHost) ||
+    /^player\.rophim12\.com$/i.test(childHost) ||
+    /^(?:www\.)?fbcdm\.net$/i.test(childHost) ||
+    /^api\.cloudbeta\.win$/i.test(childHost) ||
+    /^(?:[a-z0-9-]+\.)*cbplay\.(?:cc|live)$/i.test(childHost) ||
+
+    (
+        /^www\.motchill59\.com$/i.test(childHost) &&
+        /^\/pmm2\//i.test(absolute.pathname)
+    ) ||
+
+    (
+        /^[a-z0-9-]+\.trycloudflare\.com$/i.test(childHost) &&
+        /^\/sora\//i.test(absolute.pathname)
+    ) ||
+
+    isPltByteTransformUrl(absolute.href);
 
                         if (
                             !childAllowed
