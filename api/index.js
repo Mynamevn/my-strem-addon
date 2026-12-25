@@ -38013,6 +38013,189 @@ registerMovinaProvider({
 
 const PLT_PHIMAPI_IMDB_TITLE_CACHE = new Map();
 
+// ============================================================
+// [PRV-PHIMLONGTIENG] OFFICIAL DOMAIN DISCOVERY
+// Đọc WEB_URL từ trang đầu mối phimlongtieng.app
+// ============================================================
+
+const PLT_OFFICIAL_DOMAIN_URL =
+    "https://phimlongtieng.app/";
+
+const PLT_DOMAIN_CACHE_TTL =
+    5 * 60 * 1000;
+
+let PLT_ACTIVE_WEB_URL =
+    "https://www.baprang3.com";
+
+let PLT_DOMAIN_CACHE_EXPIRES_AT = 0;
+
+let PLT_DOMAIN_LOOKUP_PROMISE = null;
+
+
+async function pltResolveActiveDomain() {
+
+    const now = Date.now();
+
+    // Dùng domain đã xác nhận nếu cache còn hạn.
+    if (
+        PLT_ACTIVE_WEB_URL &&
+        PLT_DOMAIN_CACHE_EXPIRES_AT > now
+    ) {
+        return PLT_ACTIVE_WEB_URL;
+    }
+
+    // Tránh nhiều request cùng tải trang đầu mối.
+    if (PLT_DOMAIN_LOOKUP_PROMISE) {
+        return await PLT_DOMAIN_LOOKUP_PROMISE;
+    }
+
+    PLT_DOMAIN_LOOKUP_PROMISE = (async () => {
+
+        try {
+
+            const response = await axios.get(
+                PLT_OFFICIAL_DOMAIN_URL +
+                    "?movina_domain=" +
+                    Math.floor(now / 60000),
+                {
+                    timeout: 10000,
+                    maxRedirects: 5,
+                    responseType: "text",
+
+                    headers: {
+                        "User-Agent":
+                            "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 Chrome/131 Safari/537.36",
+
+                        "Accept":
+                            "text/html,application/xhtml+xml",
+
+                        "Cache-Control":
+                            "no-cache",
+
+                        "Pragma":
+                            "no-cache"
+                    }
+                }
+            );
+
+            const html =
+                typeof response.data === "string"
+                    ? response.data
+                    : String(response.data || "");
+
+            // Chỉ đọc cấu hình trong các thẻ script.
+            const scripts =
+                (
+                    html.match(
+                        /<script\b[^>]*>[\s\S]*?<\/script>/gi
+                    ) || []
+                ).join("\n");
+
+            // WEB_URL là địa chỉ website đang hoạt động.
+            const webUrlMatch =
+                scripts.match(
+                    /\bvar\s+WEB_URL\s*=\s*(["'])(https:\/\/[^"']+)\1\s*;/i
+                );
+
+            // WEB_DOMAIN dùng để kiểm tra tính nhất quán.
+            const webDomainMatch =
+                scripts.match(
+                    /\bvar\s+WEB_DOMAIN\s*=\s*(["'])([^"']+)\1\s*;/i
+                );
+
+            if (!webUrlMatch) {
+                throw new Error(
+                    "Không tìm thấy biến WEB_URL trong trang đầu mối."
+                );
+            }
+
+            const parsedUrl =
+                new URL(webUrlMatch[2]);
+
+            if (
+                parsedUrl.protocol !== "https:" ||
+                !parsedUrl.hostname ||
+                parsedUrl.username ||
+                parsedUrl.password ||
+                parsedUrl.port
+            ) {
+                throw new Error(
+                    "WEB_URL không hợp lệ."
+                );
+            }
+
+            const declaredDomain =
+                String(
+                    webDomainMatch?.[2] || ""
+                )
+                    .trim()
+                    .toLowerCase()
+                    .replace(/^www\./, "");
+
+            const actualDomain =
+                parsedUrl.hostname
+                    .toLowerCase()
+                    .replace(/^www\./, "");
+
+            if (
+                declaredDomain &&
+                declaredDomain !== actualDomain
+            ) {
+                throw new Error(
+                    "WEB_DOMAIN và WEB_URL không khớp."
+                );
+            }
+
+            PLT_ACTIVE_WEB_URL =
+                parsedUrl.origin;
+
+            PLT_DOMAIN_CACHE_EXPIRES_AT =
+                Date.now() +
+                PLT_DOMAIN_CACHE_TTL;
+
+            console.log(
+                "[PHIMLONGTIENG] OFFICIAL DOMAIN UPDATED:",
+                JSON.stringify({
+                    webDomain:
+                        webDomainMatch?.[2] || "",
+                    webUrl:
+                        PLT_ACTIVE_WEB_URL,
+                    cacheMinutes: 5
+                })
+            );
+
+            return PLT_ACTIVE_WEB_URL;
+
+        } catch (error) {
+
+            // Nếu trang đầu mối tạm thời lỗi,
+            // giữ domain đã xác nhận trước đó.
+            console.error(
+                "[PHIMLONGTIENG] OFFICIAL DOMAIN LOOKUP ERROR:",
+                error?.message || error
+            );
+
+            PLT_DOMAIN_CACHE_EXPIRES_AT =
+                Date.now() + 60 * 1000;
+
+            console.log(
+                "[PHIMLONGTIENG] KEEP LAST KNOWN DOMAIN:",
+                PLT_ACTIVE_WEB_URL
+            );
+
+            return PLT_ACTIVE_WEB_URL;
+
+        } finally {
+
+            PLT_DOMAIN_LOOKUP_PROMISE = null;
+
+        }
+
+    })();
+
+    return await PLT_DOMAIN_LOOKUP_PROMISE;
+}
+
 async function pltGetPhimApiImdbTitleVariants(
     imdbId,
     streamType = "series",
@@ -39937,10 +40120,9 @@ title:
     // ============================================================
     // 13. SEARCH
     // ============================================================
-
-    
+   
     let directUrl =
-        "https://phimlongtieng.link";
+    await pltResolveActiveDomain();
 
     try {
 
@@ -52166,7 +52348,10 @@ const externalStreams = [
             movieName,
 
         externalUrl:
-    "https://www.baprang3.com/search/" +
+    (
+        await pltResolveActiveDomain()
+    ) +
+    "/search/" +
     toSlug(movieName) +
     "/"
     },
