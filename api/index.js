@@ -28867,8 +28867,10 @@ const ANIMEHAY_DIRECTORY =
     "https://animehay.tv";
 
 const ANIMEHAY_BOOTSTRAP_DOMAINS = [
-    "https://animehay13.site",
-    "https://animehay14.site"
+    "https://animehay18.site",
+    "https://animehay19.site",
+    "https://animehay20.site",
+    "https://animehay21.site"
 ];
 
 let animeHayActiveDomain = null;
@@ -52119,9 +52121,9 @@ const externalStreams = [
             movieName,
 
         externalUrl:
-            "https://phimlongtieng.link/search/" +
-            toSlug(movieName) +
-            "/"
+    "https://www.baprang3.com/search/" +
+    toSlug(movieName) +
+    "/"
     },
 
     // -------------------------------------------------
@@ -52189,15 +52191,15 @@ if (!hasAnimeHayStream && animeProvidersEnabled) {
             animeHayFallbackTitle,
 
         externalUrl:
-            (
-                animeHayActiveDomain ||
-                animeHayDirectoryActiveDomain ||
-                ANIMEHAY_DIRECTORY
-            ) +
-            "/tim-kiem?keyword=" +
-            encodeURIComponent(
-                animeHayFallbackTitle
-            )
+    (
+        animeHayActiveDomain ||
+        animeHayDirectoryActiveDomain ||
+        ANIMEHAY_BOOTSTRAP_DOMAINS[0]
+    ) +
+    "/tim-kiem?keyword=" +
+    encodeURIComponent(
+        animeHayFallbackTitle
+    )
     });
 
     console.info(
