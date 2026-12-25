@@ -38614,20 +38614,22 @@ if (isCbPlayHost) {
 
 }
 
-
 // =================================================
-// GIỮ REFERER GỐC KHI ĐƯA QUA PROXY
+// REFERER THEO SERVER STREAM THỰC TẾ
 // =================================================
 
 const effectiveReferer =
     isCbPlayHost
         ? streamReferer
         : (
-            referer ||
-            streamReferer ||
-            streamUrl.origin + "/"
+            isRophimHost
+                ? streamUrl.origin + "/"
+                : (
+                    referer ||
+                    streamReferer ||
+                    streamUrl.origin + "/"
+                )
         );
-
 
 // =================================================
 // TẠO URL PROXY VERCEL
