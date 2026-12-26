@@ -33021,15 +33021,25 @@ return {
             }
         }
 
-
         console.log(
-            "[ANIMEHAY] NORMALIZED STREAMS:",
-            normalizedStreams.length
-        );
+    "[ANIMEHAY] NORMALIZED STREAMS:",
+    normalizedStreams.length
+);
 
+// Giữ riêng URL embed gốc để AnimeHay Client mở trực tiếp.
+// Không đưa URL embed vào luồng xử lý HLS.
+normalizedStreams.animeHayEmbeds =
+    animeHayServerCandidates.map(server => ({
+        name: String(server.name || "").trim(),
+        url: String(server.url || "").trim()
+    }));
 
-        return normalizedStreams;
+console.log(
+    "[ANIMEHAY CLIENT] EMBED URLS:",
+    JSON.stringify(normalizedStreams.animeHayEmbeds)
+);
 
+return normalizedStreams;
 
     } catch (e) {
 
@@ -34213,16 +34223,23 @@ const episodeUrl = await animeHayFindEpisode(
             detailUrl
         );
 
-        if (
-            !Array.isArray(loadedStreams) ||
-            !loadedStreams.length
-        ) {
-            console.log(
-                "[ANIMEHAY] NO STREAMS FROM LOADLINKS"
-            );
+        if (!Array.isArray(loadedStreams)) {
+    console.log(
+        "[ANIMEHAY] INVALID LOADLINKS RESULT"
+    );
 
-            return [];
-        }
+    return [];
+}
+
+const animeHayClientEmbeds =
+    Array.isArray(loadedStreams.animeHayEmbeds)
+        ? loadedStreams.animeHayEmbeds
+        : [];
+
+console.log(
+    "[ANIMEHAY CLIENT] EMBEDS RECEIVED:",
+    JSON.stringify(animeHayClientEmbeds)
+);
 
         const validStreams = loadedStreams.filter(stream =>
             stream &&
@@ -34245,9 +34262,22 @@ const episodeUrl = await animeHayFindEpisode(
             )
         );
 
-        if (!validStreams.length) return [];
+        if (
+    !validStreams.length &&
+    !animeHayClientEmbeds.length
+) {
+    return [];
+}
 
-        return normalizedStreamsToStremio(validStreams);
+const normalizedAnimeHayStreams =
+    normalizedStreamsToStremio(validStreams);
+
+// Gắn metadata riêng lên mảng kết quả.
+// Không biến URL embed thành URL phát HLS.
+normalizedAnimeHayStreams.animeHayEmbeds =
+    animeHayClientEmbeds;
+
+return normalizedAnimeHayStreams;
     } catch (error) {
         console.log(
             "[ANIMEHAY] FETCH ERROR:",
@@ -52417,45 +52447,6 @@ console.log(
     nguoncClientUrl
 );
 
-
-// =====================================================
-// [ANIMEHAY CLIENT] INDEPENDENT CLIENT STREAM
-// =====================================================
-
-const animeHayClientUrl =
-    "https://my-strem-addon.vercel.app/animehay-client" +
-    "?title=" +
-    encodeURIComponent(movieName || "") +
-    "&year=" +
-    encodeURIComponent(movieYear || 0);
-
-const animeHayClientStream =
-    animeProvidersEnabled
-        ? {
-            name:
-                "🧪 [AnimeHay] Browser Client Test",
-
-            title:
-                "AnimeHay Client - " +
-                movieName,
-
-            externalUrl:
-                animeHayClientUrl,
-
-            widgetPlayer:
-                animeHayClientUrl,
-
-            widgetPlayerStates: [
-                "replaceplayer"
-            ]
-        }
-        : null;
-
-console.log(
-    "[ANIMEHAY CLIENT] TEST URL:",
-    animeHayClientUrl
-);
-
 // =====================================================
 // [STREMIO-089] [PROVIDERS: ALL] STREAM RESULT AGGREGATION
 // =====================================================
@@ -52535,7 +52526,59 @@ console.log(
         : 0
 );
 
+// =====================================================
+// [ANIMEHAY CLIENT] DIRECT EMBED CLIENT
+// =====================================================
 
+const animeHayClientEmbeds =
+    Array.isArray(animehay?.animeHayEmbeds)
+        ? animehay.animeHayEmbeds
+        : [];
+
+const animeHayClientUrl =
+    "https://my-strem-addon.vercel.app/animehay-client" +
+    "?title=" +
+    encodeURIComponent(movieName || "") +
+    "&year=" +
+    encodeURIComponent(movieYear || 0) +
+    "&embeds=" +
+    encodeURIComponent(
+        JSON.stringify(animeHayClientEmbeds)
+    );
+
+const animeHayClientStream =
+    animeProvidersEnabled
+        ? {
+            name:
+                animeHayClientEmbeds.length > 0
+                    ? "▶️ [AnimeHay] Client - AHS / HY"
+                    : "▶️ [AnimeHay] Client",
+
+            title:
+                "AnimeHay - " +
+                movieName,
+
+            externalUrl:
+                animeHayClientUrl,
+
+            widgetPlayer:
+                animeHayClientUrl,
+
+            widgetPlayerStates: [
+                "replaceplayer"
+            ]
+        }
+        : null;
+
+console.log(
+    "[ANIMEHAY CLIENT] EMBEDS:",
+    JSON.stringify(animeHayClientEmbeds)
+);
+
+console.log(
+    "[ANIMEHAY CLIENT] URL:",
+    animeHayClientUrl
+);
 
   // =====================================================
   // MOVINA — COLLECT ONFLIX RESULT
@@ -53455,9 +53498,10 @@ app.get(
     }
 );
 
+
 // ============================================================
 // [ROUTE-ANIMEHAY-CLIENT] [PROVIDERS: ANIMEHAY]
-// INDEPENDENT BROWSER-SIDE SEARCH CLIENT
+// DIRECT AHS / HY EMBED CLIENT
 // ============================================================
 
 app.get(
@@ -53473,8 +53517,75 @@ app.get(
                 .send("Missing AnimeHay title");
         }
 
+        let rawEmbeds = [];
+
+        try {
+            const parsed = JSON.parse(
+                String(req.query.embeds || "[]")
+            );
+
+            if (Array.isArray(parsed)) {
+                rawEmbeds = parsed;
+            }
+        } catch (_) {
+            rawEmbeds = [];
+        }
+
+        // Chỉ chấp nhận HTTPS từ hai hệ thống embed
+        // đã xác định trong AnimeHay.
+        const embeds = [];
+
+        for (const item of rawEmbeds) {
+            const name = String(
+                item?.name || ""
+            ).trim();
+
+            const rawUrl = String(
+                item?.url || ""
+            ).trim();
+
+            try {
+                const parsedUrl = new URL(rawUrl);
+
+                const hostname =
+                    parsedUrl.hostname.toLowerCase();
+
+                const trustedHost =
+                    /(^|\.)vipah06\.xyz$/i.test(hostname) ||
+                    /(^|\.)ahay\.video$/i.test(hostname) ||
+                    /(^|\.)ahay\.stream$/i.test(hostname);
+
+                if (
+                    parsedUrl.protocol !== "https:" ||
+                    !trustedHost
+                ) {
+                    continue;
+                }
+
+                if (
+                    embeds.some(
+                        entry => entry.url === parsedUrl.href
+                    )
+                ) {
+                    continue;
+                }
+
+                embeds.push({
+                    name: name || "AnimeHay Server",
+                    url: parsedUrl.href
+                });
+
+            } catch (_) {
+                continue;
+            }
+        }
+
         const safeTitle =
             JSON.stringify(title)
+                .replace(/</g, "\\u003c");
+
+        const safeEmbeds =
+            JSON.stringify(embeds)
                 .replace(/</g, "\\u003c");
 
         res.setHeader(
@@ -53519,37 +53630,29 @@ h2 {
     padding: 14px;
     background: #222;
     border-radius: 8px;
-    white-space: pre-wrap;
     line-height: 1.6;
 }
 
 .result {
     display: block;
     margin-top: 12px;
-    padding: 14px;
+    padding: 16px;
     background: #252525;
     border-radius: 8px;
     color: #fff;
     text-decoration: none;
+    font-weight: bold;
 }
 
 .result:hover {
     background: #383838;
 }
 
-button {
-    padding: 12px 18px;
-    margin: 12px 8px 0 0;
-    border: 0;
-    border-radius: 6px;
-    cursor: pointer;
-}
-
-#diagnostics {
-    margin-top: 20px;
+.note {
+    margin-top: 18px;
     color: #aaa;
     font-size: 13px;
-    white-space: pre-wrap;
+    line-height: 1.6;
 }
 </style>
 </head>
@@ -53557,15 +53660,13 @@ button {
 <body>
 <main>
 
-<h2>AnimeHay Client thử nghiệm</h2>
+<h2>AnimeHay Client</h2>
 
-<div id="status">
-Đang kiểm tra khả năng truy cập AnimeHay từ trình duyệt...
-</div>
+<div id="status"></div>
 
 <div id="results"></div>
 
-<div id="diagnostics"></div>
+<div class="note" id="note"></div>
 
 </main>
 
@@ -53573,6 +53674,7 @@ button {
 (function () {
 
     const TITLE = ${safeTitle};
+    const EMBEDS = ${safeEmbeds};
 
     const DOMAINS = [
         "https://animehay18.site",
@@ -53587,34 +53689,10 @@ button {
     const resultsEl =
         document.getElementById("results");
 
-    const diagnosticsEl =
-        document.getElementById("diagnostics");
+    const noteEl =
+        document.getElementById("note");
 
-    const diagnostics = [];
-
-    function log(message, data) {
-
-        const line =
-            message +
-            (
-                data !== undefined
-                    ? " " + JSON.stringify(data)
-                    : ""
-            );
-
-        diagnostics.push(line);
-
-        console.log(
-            "[ANIMEHAY CLIENT]",
-            message,
-            data || ""
-        );
-
-        diagnosticsEl.textContent =
-    diagnostics.join("\\n");
-    }
-
-    function addLink(title, url) {
+    function addLink(label, url) {
 
         const link =
             document.createElement("a");
@@ -53623,187 +53701,63 @@ button {
         link.href = url;
         link.target = "_blank";
         link.rel = "noopener noreferrer";
-        link.textContent = title;
+        link.textContent = label;
 
         resultsEl.appendChild(link);
     }
 
-    async function testDomain(domain) {
-
-        const searchUrls = [
-            domain +
-                "/tim-kiem?keyword=" +
-                encodeURIComponent(TITLE),
-
-            domain +
-                "/tim-kiem/" +
-                encodeURIComponent(
-                    TITLE
-                        .normalize("NFD")
-                        .replace(/[\\u0300-\\u036f]/g, "")
-                        .toLowerCase()
-                        .replace(/[^a-z0-9]+/g, "-")
-                        .replace(/^-+|-+$/g, "")
-                )
-        ];
-
-        for (const url of searchUrls) {
-
-            log("FETCH START:", url);
-
-            try {
-
-                const response = await fetch(
-                    url,
-                    {
-                        method: "GET",
-                        mode: "cors",
-                        credentials: "include",
-                        redirect: "follow",
-                        cache: "no-store"
-                    }
-                );
-
-                log("FETCH RESPONSE:", {
-                    requestedUrl: url,
-                    status: response.status,
-                    finalUrl: response.url,
-                    ok: response.ok
-                });
-
-                if (!response.ok) {
-                    continue;
-                }
-
-                const html =
-                    await response.text();
-
-                log("HTML RECEIVED:", {
-                    length: html.length,
-                    preview: html.substring(0, 120)
-                });
-
-                const doc =
-                    new DOMParser().parseFromString(
-                        html,
-                        "text/html"
-                    );
-
-                const anchors =
-                    Array.from(
-                        doc.querySelectorAll("a[href]")
-                    );
-
-                let count = 0;
-
-                for (const anchor of anchors) {
-
-                    let target;
-
-                    try {
-                        target = new URL(
-                            anchor.getAttribute("href"),
-                            response.url
-                        );
-                    } catch (_) {
-                        continue;
-                    }
-
-                    if (
-                        !/animehay/i.test(target.hostname) ||
-                        !/\\/thong-tin-phim\\//i.test(
-                            target.pathname
-                        )
-                    ) {
-                        continue;
-                    }
-
-                    const name =
-                        anchor.getAttribute("title") ||
-                        anchor.querySelector("img")?.alt ||
-                        anchor.textContent.trim() ||
-                        "AnimeHay result";
-
-                    addLink(
-                        name,
-                        target.href
-                    );
-
-                    count++;
-                }
-
-                log("SEARCH PARSED:", {
-                    domain,
-                    candidates: count
-                });
-
-                if (count > 0) {
-
-                    statusEl.textContent =
-                        "Đọc được trang tìm kiếm AnimeHay. " +
-                        "Đã tìm thấy " +
-                        count +
-                        " kết quả. Chọn kết quả để mở trang phim.";
-
-                    return true;
-                }
-
-                if (html.length > 0) {
-
-                    statusEl.textContent =
-                        "Đã đọc được HTML nhưng chưa tìm thấy " +
-                        "liên kết trang phim theo cấu trúc hiện tại.";
-
-                    return true;
-                }
-
-            } catch (error) {
-
-                log("FETCH ERROR:", {
-                    url,
-                    message: error?.message || String(error)
-                });
-            }
-        }
-
-        return false;
-    }
-
-    async function start() {
+    if (EMBEDS.length > 0) {
 
         statusEl.textContent =
-            "Đang kiểm tra: " + TITLE;
+            "Đã tìm thấy " +
+            EMBEDS.length +
+            " máy chủ AnimeHay cho: " +
+            TITLE;
 
-        for (const domain of DOMAINS) {
+        for (const server of EMBEDS) {
 
-            const success =
-                await testDomain(domain);
+            const serverName =
+                String(server.name || "").toUpperCase();
 
-            if (success) {
-                return;
-            }
-        }
-
-        statusEl.textContent =
-            "Trình duyệt không đọc được nội dung tìm kiếm " +
-            "AnimeHay qua fetch. Có thể request bị CORS hoặc " +
-            "Cloudflare chặn. Hãy dùng liên kết bên dưới để " +
-            "kiểm tra trang AnimeHay trực tiếp.";
-
-        for (const domain of DOMAINS) {
+            const label =
+                /AHS/i.test(serverName)
+                    ? "▶ MỞ AHS"
+                    : /HY/i.test(serverName)
+                        ? "▶ MỞ HY"
+                        : "▶ MỞ " + server.name;
 
             addLink(
-                "Mở AnimeHay: " + domain,
-                domain +
-                    "/tim-kiem?keyword=" +
-                    encodeURIComponent(TITLE)
+                label,
+                server.url
             );
         }
 
-        log("ALL DOMAINS FAILED");
+        noteEl.textContent =
+            "Các lựa chọn trên mở trực tiếp trang embed " +
+            "của máy chủ. Nếu một máy chủ không hoạt động, " +
+            "hãy quay lại và thử máy chủ còn lại.";
+
+        return;
     }
 
-    start();
+    statusEl.textContent =
+        "MOVINA chưa lấy được URL embed của tập này. " +
+        "Có thể AnimeHay đang chặn request bằng Cloudflare. " +
+        "Bạn có thể mở trang tìm kiếm trực tiếp bên dưới.";
+
+    for (const domain of DOMAINS) {
+
+        addLink(
+            "MỞ ANIMEHAY - " + domain,
+            domain +
+                "/tim-kiem?keyword=" +
+                encodeURIComponent(TITLE)
+        );
+    }
+
+    noteEl.textContent =
+        "Khi không có URL embed, Client không tự tạo link AHS/HY. " +
+        "Hãy thử truy cập AnimeHay trực tiếp.";
 
 })();
 </script>
