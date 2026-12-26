@@ -31924,10 +31924,189 @@ async function animeHayExtractVideoUrls(
 // ANIMEHAY EMBED RESOLVER
 // =====================================================
 
+
 async function animeHayResolveEmbed(
     embedUrl,
     refererUrl = ""
 ) {
+    if (!embedUrl) return [];
+
+    let parsedEmbed;
+
+    try {
+        parsedEmbed = new URL(embedUrl);
+    } catch (_) {
+        return [];
+    }
+
+    const hostname = parsedEmbed.hostname.toLowerCase();
+
+    // AHS: đọc M3U8_URL và thử làm mới qua /source.
+    if (
+        /(^|\.)vipah06\.xyz$/i.test(hostname) &&
+        /^\/embed\/\d+\/?$/i.test(parsedEmbed.pathname)
+    ) {
+        try {
+            const headers = {
+                "User-Agent":
+                    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) " +
+                    "AppleWebKit/537.36 (KHTML, like Gecko) " +
+                    "Chrome/156.0.0.0 Safari/537.36",
+                "Accept":
+                    "text/html,application/xhtml+xml,*/*",
+                "Referer":
+                    refererUrl || "https://animehay.tv/"
+            };
+
+            const embedResponse = await axios.get(
+                embedUrl,
+                {
+                    timeout: 12000,
+                    headers
+                }
+            );
+
+            const embedHtml = String(
+                embedResponse?.data || ""
+            );
+
+            const videoIdMatch = embedHtml.match(
+                /\bvar\s+VIDEO_ID\s*=\s*['"](\d+)['"]/i
+            );
+
+            const m3u8Match = embedHtml.match(
+                /\bvar\s+M3U8_URL\s*=\s*['"]([^'"]+)['"]/i
+            );
+
+            const pathIdMatch = parsedEmbed.pathname.match(
+                /\/embed\/(\d+)/i
+            );
+
+            const videoId =
+                videoIdMatch?.[1] ||
+                pathIdMatch?.[1] ||
+                "";
+
+            let m3u8Url = "";
+
+            if (m3u8Match?.[1]) {
+                try {
+                    m3u8Url = new URL(
+                        animeHayUnescapeUrl(m3u8Match[1]),
+                        embedUrl
+                    ).href;
+                } catch (_) {}
+            }
+
+            // Thử lấy URL mới. Nếu endpoint lỗi thì giữ URL ban đầu.
+            if (videoId) {
+                try {
+                    const sourceUrl =
+                        parsedEmbed.origin +
+                        "/embed/" +
+                        encodeURIComponent(videoId) +
+                        "/source" +
+                        parsedEmbed.search;
+
+                    const sourceResponse = await axios.get(
+                        sourceUrl,
+                        {
+                            timeout: 8000,
+                            headers: {
+                                ...headers,
+                                "Referer": embedUrl,
+                                "Accept": "application/json,*/*"
+                            }
+                        }
+                    );
+
+                    let sourceData = sourceResponse?.data;
+
+                    if (typeof sourceData === "string") {
+                        try {
+                            sourceData = JSON.parse(sourceData);
+                        } catch (_) {
+                            sourceData = null;
+                        }
+                    }
+
+                    if (
+                        sourceData?.ok &&
+                        typeof sourceData.url === "string"
+                    ) {
+                        const refreshedUrl = new URL(
+                            sourceData.url,
+                            embedUrl
+                        );
+
+                        if (
+                            refreshedUrl.protocol === "https:" &&
+                            /\.m3u8(?:[?#]|$)/i.test(
+                                refreshedUrl.href
+                            )
+                        ) {
+                            m3u8Url = refreshedUrl.href;
+                        }
+                    }
+                } catch (refreshError) {
+                    console.log(
+                        "[ANIMEHAY AHS] SOURCE REFRESH FALLBACK:",
+                        refreshError?.response?.status ||
+                        refreshError?.message ||
+                        String(refreshError)
+                    );
+                }
+            }
+
+            if (
+                m3u8Url &&
+                /^https:\/\//i.test(m3u8Url) &&
+                /\.m3u8(?:[?#]|$)/i.test(m3u8Url)
+            ) {
+                console.log(
+                    "[ANIMEHAY AHS] SOURCE RESOLVED:",
+                    JSON.stringify({
+                        videoId,
+                        refreshed: Boolean(
+                            m3u8Match?.[1] &&
+                            m3u8Url !== m3u8Match[1]
+                        ),
+                        url: m3u8Url
+                    })
+                );
+
+                return [{
+                    url: m3u8Url,
+                    referer: embedUrl,
+                    quality: 0,
+                    isM3u8: true
+                }];
+            }
+
+            console.log(
+                "[ANIMEHAY AHS] M3U8 NOT FOUND:",
+                embedUrl
+            );
+
+        } catch (error) {
+            console.log(
+                "[ANIMEHAY AHS] EMBED ERROR:",
+                error?.response?.status ||
+                error?.message ||
+                String(error)
+            );
+        }
+    }
+
+    // Các server khác vẫn dùng bộ phân tích hiện tại.
+    return animeHayExtractVideoUrls(
+        embedUrl,
+        {
+            timeout: 12000
+        }
+    );
+}
+
 
     if (
         !embedUrl
@@ -32335,12 +32514,12 @@ async function animeHayLoadLinks(
 
                     const resolveStartedAt = Date.now();
 
-const links = await animeHayExtractVideoUrls(
+
+const links = await animeHayResolveEmbed(
     server.url,
-    {
-        timeout: 2200
-    }
+    episodeUrl
 );
+
 
 console.log(
     "[ANIMEHAY] SERVER RESOLVE RESULT:",
