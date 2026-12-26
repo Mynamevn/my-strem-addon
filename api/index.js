@@ -52417,6 +52417,39 @@ console.log(
 );
 
 
+// =====================================================
+// [ANIMEHAY DIRECT TEST] CHỈ DÙNG KIỂM TRA SPIRITED AWAY
+// Không dùng các URL IDM này cho phim khác.
+// =====================================================
+
+const animeHayDirectTestStreams =
+    /spirited\s*away/i.test(
+        String(movieName || "")
+    )
+        ? [
+            {
+                name: "🧪 [AnimeHay] AHS Direct Test",
+                title: "Spirited Away - AnimeHay AHS",
+                url: "https://s1.vipah06.xyz/hls/6420/sd/index.m3u8",
+                type: "m3u8",
+                provider: "animehay",
+                headers: {
+                    "Referer": "https://animehay18.site/"
+                }
+            },
+            {
+                name: "🧪 [AnimeHay] HY Direct Test",
+                title: "Spirited Away - AnimeHay HY",
+                url: "https://acknowledge-provisions-strictly-vista.trycloudflare.com/sora/772472832/K3BnTTdEamVIQTNKWHoxM3FHbU90MThZa3RwRUZWT2E3dzlvaWswSG5ZN0wzeFFWOUE",
+                type: "m3u8",
+                provider: "animehay",
+                headers: {
+                    "Referer": "https://animehay18.site/"
+                }
+            }
+        ]
+        : [];
+
 const directStreams = [
 
     ...nguonc,
@@ -52424,6 +52457,7 @@ const directStreams = [
     ...kkphim,
 
     ...vsmov,
+
     ...longtieng,
 
     ...phimhdcs,
@@ -52436,7 +52470,9 @@ const directStreams = [
 
     ...(animeHayClientStream
         ? [animeHayClientStream]
-        : [])
+        : []),
+
+    ...animeHayDirectTestStreams
 
 ];
 
