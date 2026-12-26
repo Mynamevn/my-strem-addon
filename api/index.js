@@ -52457,7 +52457,6 @@ const directStreams = [
     ...kkphim,
 
     ...vsmov,
-
     ...longtieng,
 
     ...phimhdcs,
@@ -52470,9 +52469,7 @@ const directStreams = [
 
     ...(animeHayClientStream
         ? [animeHayClientStream]
-        : []),
-
-    ...animeHayDirectTestStreams
+        : [])
 
 ];
 
