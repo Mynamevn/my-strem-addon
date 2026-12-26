@@ -32107,23 +32107,6 @@ async function animeHayResolveEmbed(
     );
 }
 
-
-    if (
-        !embedUrl
-    ) {
-
-        return [];
-
-    }
-
-
-    return animeHayExtractVideoUrls(
-        embedUrl
-    );
-
-}
-
-
 // =====================================================
 // ANIMEHAY LOAD LINKS
 // =====================================================
